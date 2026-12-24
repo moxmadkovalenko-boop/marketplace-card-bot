@@ -1,186 +1,305 @@
 
 import os
-import io
-import textwrap
+import json
+import re
+import asyncio
+from io import BytesIO
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
 from aiogram.types import Message, BufferedInputFile
+from aiogram.filters import CommandStart
+
+from google import genai
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-TOKEN = os.getenv("BOT_TOKEN")
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-bot = Bot(token=TOKEN)
+bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-users = {}
+client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+
+photos = {}
 
 W, H = 1000, 1300
 
 
-def get_font(size, bold=False):
-    name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
-    path = "/usr/share/fonts/truetype/dejavu/" + name
-    return ImageFont.truetype(path, size)
+def font(size, bold=False):
+    paths = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+        if bold else
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf"
+        if bold else
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"
+    ]
+
+    for path in paths:
+        if os.path.exists(path):
+            return ImageFont.truetype(path, size)
+
+    return ImageFont.load_default()
 
 
-def create_card(photo_data, description):
-    image = Image.new("RGB", (W, H), "#101E2D")
-    draw = ImageDraw.Draw(image)
+def analyze_product(photo_bytes, user_prompt):
+    image = Image.open(BytesIO(photo_bytes)).convert("RGB")
 
-    # Градиентный фон
+    instruction = f"""
+Ты профессиональный дизайнер карточек Wildberries и Ozon.
+
+Проанализируй фотографию товара и выполни задание пользователя:
+
+{user_prompt}
+
+Верни ТОЛЬКО JSON такого формата:
+{{
+"title": "Короткий продающий заголовок",
+"subtitle": "Краткое описание товара",
+"benefits": ["Преимущество 1", "Преимущество 2", "Преимущество 3"],
+"specs": ["Характеристика 1", "Характеристика 2"],
+"accent": "#36A9E1"
+}}
+
+Правила:
+- Определи товар по фотографии.
+- Не выдумывай характеристики.
+- Используй данные пользователя, если они указаны.
+- Если характеристика неизвестна, не указывай её.
+- Заголовок должен быть коротким.
+- Преимущества должны быть понятными и продающими.
+- Соблюдай стиль из промпта.
+- Не описывай то, чего не видно и не указано.
+"""
+
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=[image, instruction]
+    )
+
+    raw = response.text.strip()
+    raw = re.sub(r"^```json\s*", "", raw)
+    raw = re.sub(r"\s*```$", "", raw)
+
+    return json.loads(raw)
+
+
+def create_card(photo_bytes, data, prompt):
+    image = Image.new("RGB", (W, H), "#10172A")
+    pixels = image.load()
+
     for y in range(H):
         t = y / H
         color = (
             int(12 + 15 * t),
-            int(32 + 22 * t),
-            int(52 + 35 * t)
+            int(20 + 20 * t),
+            int(40 + 35 * t)
         )
-        draw.line((0, y, W, y), fill=color)
+        for x in range(W):
+            pixels[x, y] = color
 
-    # Декоративные элементы
-    draw.ellipse((720, -180, 1150, 250), fill="#174C63")
-    draw.ellipse((-180, 850, 220, 1250), fill="#183F58")
+    draw = ImageDraw.Draw(image)
 
-    lines = [x.strip(" •-") for x in description.splitlines() if x.strip()]
-    title = lines[0][:55] if lines else "НОВИНКА"
-    benefits = lines[1:4]
+    accent = data.get("accent", "#36A9E1")
+    if not re.fullmatch(r"#[0-9A-Fa-f]{6}", accent):
+        accent = "#36A9E1"
 
-    # Верхний заголовок
+    title = str(data.get("title", "ТОВАР ДНЯ"))[:65]
+    subtitle = str(data.get("subtitle", ""))[:100]
+    benefits = data.get("benefits", [])[:3]
+    specs = data.get("specs", [])[:2]
+
     draw.rounded_rectangle(
-        (55, 55, 350, 115),
-        radius=25,
-        fill="#00AFA0"
+        (45, 35, 955, 125),
+        radius=28,
+        fill=accent
     )
-    draw.text((80, 68), "ТОВАР ДНЯ", font=get_font(27, True), fill="white")
 
-    # Название
-    title_font = get_font(53, True)
-    words = title.split()
-    rows = []
-    current = ""
+    draw.text(
+        (500, 80),
+        "ТОВАР ДНЯ",
+        font=font(37, True),
+        fill="white",
+        anchor="mm"
+    )
 
-    for word in words:
-        test = (current + " " + word).strip()
-        if draw.textbbox((0, 0), test, font=title_font)[2] < 890:
-            current = test
-        else:
-            rows.append(current)
-            current = word
+    draw.text(
+        (55, 155),
+        title,
+        font=font(49, True),
+        fill="white"
+    )
 
-    if current:
-        rows.append(current)
+    draw.text(
+        (58, 220),
+        subtitle,
+        font=font(23),
+        fill="#C5D3E8"
+    )
 
-    y = 150
-    for row in rows[:2]:
-        draw.text((55, y), row, font=title_font, fill="white")
-        y += 65
-
-    # Область товара
+    # Большое окно с оригинальной фотографией товара
     draw.rounded_rectangle(
-        (55, 300, 945, 900),
+        (55, 285, 945, 835),
         radius=35,
         fill="#FFFFFF"
     )
 
-    product = Image.open(io.BytesIO(photo_data)).convert("RGB")
-    product.thumbnail((820, 530))
+    product = Image.open(BytesIO(photo_bytes)).convert("RGB")
+    product.thumbnail((820, 490), Image.Resampling.LANCZOS)
 
-    x = (W - product.width) // 2
-    py = 320 + (550 - product.height) // 2
-    image.paste(product, (x, py))
+    px = (W - product.width) // 2
+    py = 300 + (510 - product.height) // 2
+
+    image.paste(product, (px, py))
 
     draw = ImageDraw.Draw(image)
 
-    # Преимущества
     draw.text(
-        (60, 950),
+        (55, 875),
         "ПОЧЕМУ ВЫБИРАЮТ ЭТОТ ТОВАР",
-        font=get_font(27, True),
-        fill="#54E5D2"
+        font=font(28, True),
+        fill=accent
     )
 
-    y = 1015
-    for benefit in benefits:
+    y = 930
+
+    for index, benefit in enumerate(benefits):
+        benefit = str(benefit)[:85]
+
         draw.rounded_rectangle(
             (55, y, 945, y + 75),
-            radius=22,
-            fill="#203B50"
+            radius=20,
+            fill="#202D47",
+            outline=accent,
+            width=2
         )
-        draw.ellipse((78, y + 22, 108, y + 52), fill="#00C9A7")
-        draw.text((84, y + 19), "✓", font=get_font(24, True), fill="white")
+
+        draw.ellipse(
+            (75, y + 17, 115, y + 57),
+            fill=accent
+        )
+
         draw.text(
-            (130, y + 19),
-            benefit[:65],
-            font=get_font(25, True),
+            (95, y + 37),
+            str(index + 1),
+            font=font(20, True),
+            fill="white",
+            anchor="mm"
+        )
+
+        draw.text(
+            (135, y + 23),
+            benefit,
+            font=font(23, True),
             fill="white"
         )
-        y += 90
 
-    draw.text(
-        (55, 1240),
-        "КАЧЕСТВО • СТИЛЬ • УДОБСТВО",
-        font=get_font(22, True),
-        fill="#9AB9C9"
-    )
+        y += 88
 
-    result = io.BytesIO()
-    image.save(result, format="JPEG", quality=95)
-    return result.getvalue()
+    if specs:
+        draw.text(
+            (55, 1200),
+            "ХАРАКТЕРИСТИКИ",
+            font=font(20, True),
+            fill=accent
+        )
+
+        draw.text(
+            (55, 1235),
+            "  •  ".join(str(s)[:40] for s in specs),
+            font=font(18),
+            fill="#D6E0EF"
+        )
+
+    output = BytesIO()
+    image.save(output, format="JPEG", quality=94)
+    output.seek(0)
+
+    return output.getvalue()
 
 
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer(
-        "Привет! Я создаю рекламные карточки товаров.\n\n"
+        "Привет! Я создаю продающие карточки товаров.\n\n"
         "1. Отправь фотографию товара.\n"
-        "2. Напиши название товара первой строкой.\n"
-        "3. Ниже напиши до трёх преимуществ."
+        "2. Следом отправь свой промпт.\n"
+        "3. Получи готовую карточку!"
     )
 
 
 @dp.message(F.photo)
-async def photo_handler(message: Message):
-    users[message.from_user.id] = message.photo[-1].file_id
+async def receive_photo(message: Message):
+    photos[message.from_user.id] = message.photo[-1].file_id
+
     await message.answer(
-        "Фото получил! Теперь отправь название товара "
-        "и до трёх преимуществ, каждое с новой строки."
+        "Фото получил! Теперь отправь промпт с описанием "
+        "желаемого дизайна и карточки."
     )
 
 
 @dp.message(F.text)
-async def text_handler(message: Message):
+async def receive_prompt(message: Message):
     user_id = message.from_user.id
 
-    if user_id not in users:
+    if user_id not in photos:
         await message.answer("Сначала отправь фотографию товара.")
         return
 
-    await message.answer("Создаю рекламную карточку... 🎨")
+    if not client:
+        await message.answer(
+            "Не подключён GEMINI_API_KEY. "
+            "Добавь ключ в GitHub Secrets."
+        )
+        return
+
+    await message.answer("Анализирую товар и создаю карточку...")
 
     try:
-        file = await bot.get_file(users[user_id])
-        photo_data = io.BytesIO()
-        await bot.download_file(file.file_path, destination=photo_data)
+        file = await bot.get_file(photos[user_id])
+        photo_buffer = BytesIO()
 
-        card = create_card(photo_data.getvalue(), message.text)
+        await bot.download_file(
+            file.file_path,
+            destination=photo_buffer
+        )
+
+        photo_bytes = photo_buffer.getvalue()
+
+        data = await asyncio.to_thread(
+            analyze_product,
+            photo_bytes,
+            message.text
+        )
+
+        card = await asyncio.to_thread(
+            create_card,
+            photo_bytes,
+            data,
+            message.text
+        )
 
         await message.answer_photo(
             BufferedInputFile(card, filename="product_card.jpg"),
-            caption="Готово! Твоя карточка товара создана."
+            caption="Готово! Твоя продающая карточка."
         )
 
-        del users[user_id]
+        photos.pop(user_id, None)
 
     except Exception as error:
-        await message.answer("Ошибка при создании карточки. Попробуй ещё раз.")
-        print(error)
+        print("BOT ERROR:", repr(error))
+        await message.answer(
+            "Не получилось создать карточку. "
+            "Проверь API-ключ и попробуй ещё раз."
+        )
+
+
+async def main():
+    if not BOT_TOKEN:
+        raise RuntimeError("Не задан BOT_TOKEN")
+
+    await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
-    import asyncio
-
-    async def main():
-        await dp.start_polling(bot)
-
     asyncio.run(main())
