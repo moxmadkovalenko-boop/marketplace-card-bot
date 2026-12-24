@@ -3,19 +3,19 @@ import os
 import io
 import re
 import json
-import random
 import asyncio
 import logging
 import threading
-import requests
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message, BufferedInputFile
 from aiogram.filters import CommandStart
 
-from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 from google import genai
 from google.genai import types
+
+# ---------------- НАСТРОЙКИ ----------------
 
 logging.basicConfig(level=logging.INFO)
 
@@ -31,59 +31,54 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 
 TEXT_MODEL = "gemini-3.5-flash-lite"
 
+user_photos = {}
 remover = None
 remover_lock = threading.Lock()
-user_photos = {}
 
-SCENES = {
-    "bathroom": [
-        "https://images.unsplash.com/photo-1620626011761-996317b8d101?w=1200",
-        "https://images.unsplash.com/photo-1600566753086-00f18fb6b3ea?w=1200",
-    ],
-    "electronics": [
-        "https://images.unsplash.com/photo-1498049794561-7780e7231661?w=1200",
-        "https://images.unsplash.com/photo-1519389950473-47ba0277781c?w=1200",
-        "https://images.unsplash.com/photo-1550747585-347a0d4c7a2b?w=1200",
-    ],
-    "beauty": [
-        "https://images.unsplash.com/photo-1608248543803-ba4f8c70ae0b?w=1200",
-        "https://images.unsplash.com/photo-1596462502278-27bfdc403348?w=1200",
-    ],
-    "home": [
-        "https://images.unsplash.com/photo-1600210492486-724fe5c67fb0?w=1200",
-        "https://images.unsplash.com/photo-1600607687939-ce8a6c25118c?w=1200",
-    ],
-    "nature": [
-        "https://images.unsplash.com/photo-1470770841072-f978cf4d019e?w=1200",
-        "https://images.unsplash.com/photo-1441974231531-c6227db76b6e?w=1200",
-    ],
+# Яркие цветовые схемы по категориям
+PALETTES = {
+    "electronics": {
+        "a": (35, 95, 255),
+        "b": (100, 40, 230),
+        "accent": (0, 220, 255),
+        "light": (235, 243, 255)
+    },
+    "beauty": {
+        "a": (255, 65, 145),
+        "b": (165, 55, 220),
+        "accent": (255, 205, 80),
+        "light": (255, 238, 247)
+    },
+    "bathroom": {
+        "a": (0, 175, 190),
+        "b": (35, 105, 220),
+        "accent": (110, 255, 220),
+        "light": (225, 250, 250)
+    },
+    "home": {
+        "a": (255, 135, 35),
+        "b": (235, 65, 65),
+        "accent": (255, 220, 80),
+        "light": (255, 244, 225)
+    },
+    "food": {
+        "a": (70, 180, 75),
+        "b": (20, 125, 100),
+        "accent": (255, 220, 65),
+        "light": (238, 255, 225)
+    },
+    "other": {
+        "a": (115, 75, 235),
+        "b": (35, 135, 220),
+        "accent": (255, 205, 65),
+        "light": (240, 235, 255)
+    }
 }
 
 
-def wants_background_removal(prompt):
-    text = prompt.lower().replace("ё", "е")
+# ---------------- ШРИФТЫ ----------------
 
-    commands = [
-        "убери фон",
-        "удали фон",
-        "убрать фон",
-        "удалить фон",
-        "убери задний фон",
-        "удали задний фон",
-        "убрать задний фон",
-        "удалить задний фон",
-        "сделай прозрачный фон",
-        "прозрачный задний фон",
-        "вырежи товар",
-        "вырезать товар",
-        "remove background",
-        "remove the background",
-    ]
-
-    return any(command in text for command in commands)
-
-
-def get_font(size, bold=False):
+def font(size, bold=False):
     path = (
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
         if bold else
@@ -95,62 +90,7 @@ def get_font(size, bold=False):
         return ImageFont.load_default()
 
 
-def analyze_product(photo_bytes, user_prompt):
-    prompt = f"""
-Проанализируй товар на фотографии.
-
-Пожелания:
-{user_prompt}
-
-Верни только JSON:
-{{
-"title": "Название товара",
-"subtitle": "Короткий заголовок",
-"category": "Категория",
-"scene": "bathroom, electronics, beauty, home или nature",
-"characteristics": ["Характеристика 1", "Характеристика 2", "Характеристика 3"],
-"benefits": ["Преимущество 1", "Преимущество 2"]
-}}
-
-Выбор окружения:
-- Зубные щётки, бытовая химия, гигиена: bathroom.
-- Телефоны, компьютеры, электроника: electronics.
-- Косметика, духи, кремы: beauty.
-- Дом и кухня: home.
-- Остальное: подходящая сцена.
-
-Не выдумывай характеристики.
-Пиши на русском.
-"""
-
-    response = client.models.generate_content(
-        model=TEXT_MODEL,
-        contents=[
-            prompt,
-            types.Part.from_bytes(
-                data=photo_bytes,
-                mime_type="image/jpeg"
-            )
-        ]
-    )
-
-    raw = (response.text or "").strip()
-    raw = re.sub(r"^```(?:json)?", "", raw)
-    raw = re.sub(r"```$", "", raw).strip()
-
-    start = raw.find("{")
-    end = raw.rfind("}")
-
-    if start < 0 or end < 0:
-        raise ValueError("Не удалось распознать товар")
-
-    data = json.loads(raw[start:end + 1])
-
-    if data.get("scene") not in SCENES:
-        data["scene"] = "home"
-
-    return data
-
+# ---------------- УДАЛЕНИЕ ФОНА ----------------
 
 def remove_background(photo_bytes):
     global remover
@@ -180,31 +120,132 @@ def remove_background(photo_bytes):
     return result
 
 
-def download_scene(scene):
-    urls = SCENES.get(scene, SCENES["home"])
-    choices = urls.copy()
-    random.shuffle(choices)
+# ---------------- АНАЛИЗ ТОВАРА ----------------
 
-    for url in choices:
-        try:
-            response = requests.get(
-                url,
-                timeout=20,
-                headers={"User-Agent": "Mozilla/5.0"}
+def analyze_product(photo_bytes, user_prompt):
+    prompt = f"""
+Ты профессиональный специалист по карточкам товаров маркетплейсов.
+
+Внимательно изучи фотографию товара.
+
+Пожелания пользователя:
+{user_prompt}
+
+Верни ТОЛЬКО JSON такого формата:
+
+{{
+  "title": "Короткое точное название товара",
+  "subtitle": "Короткая рекламная фраза без выдуманных обещаний",
+  "category": "electronics, beauty, bathroom, home, food или other",
+  "characteristics": [
+    "Подтверждённая характеристика",
+    "Подтверждённая характеристика",
+    "Подтверждённая характеристика"
+  ],
+  "benefits": [
+    "Понятное преимущество",
+    "Понятное преимущество"
+  ]
+}}
+
+ВАЖНЫЕ ПРАВИЛА:
+1. Определи именно тот товар, который изображён.
+2. Не путай товар с фоном и другими предметами.
+3. Не придумывай мощность, объём, размеры, материалы,
+   функции, комплектацию и технические характеристики.
+4. Если характеристика не видна и не указана пользователем,
+   не добавляй её.
+5. Не повторяй одно и то же разными словами.
+6. Пиши коротко, понятно и грамотно по-русски.
+7. Не используй пустые рекламные фразы.
+8. Не добавляй неподтверждённые медицинские свойства.
+9. Если точная характеристика неизвестна, лучше пропусти её.
+
+Категории:
+- Электроника: electronics.
+- Косметика и парфюмерия: beauty.
+- Щётки, гигиена и бытовая химия: bathroom.
+- Дом и кухня: home.
+- Еда и напитки: food.
+- Остальное: other.
+"""
+
+    response = client.models.generate_content(
+        model=TEXT_MODEL,
+        contents=[
+            prompt,
+            types.Part.from_bytes(
+                data=photo_bytes,
+                mime_type="image/jpeg"
             )
-            response.raise_for_status()
+        ]
+    )
 
-            return Image.open(
-                io.BytesIO(response.content)
-            ).convert("RGB")
+    raw = (response.text or "").strip()
+    raw = re.sub(r"^```(?:json)?", "", raw)
+    raw = re.sub(r"```$", "", raw).strip()
 
-        except Exception:
-            logging.exception("Ошибка загрузки фона")
+    start = raw.find("{")
+    end = raw.rfind("}")
 
-    return Image.new("RGB", (1200, 1600), (35, 45, 65))
+    if start == -1 or end == -1:
+        raise ValueError("ИИ не вернул правильное описание товара")
+
+    data = json.loads(raw[start:end + 1])
+
+    if data.get("category") not in PALETTES:
+        data["category"] = "other"
+
+    data["title"] = str(data.get("title") or "ТОВАР")
+    data["subtitle"] = str(data.get("subtitle") or "")
+
+    if not isinstance(data.get("characteristics"), list):
+        data["characteristics"] = []
+
+    if not isinstance(data.get("benefits"), list):
+        data["benefits"] = []
+
+    data["characteristics"] = [
+        str(x)[:100] for x in data["characteristics"][:4]
+    ]
+    data["benefits"] = [
+        str(x)[:100] for x in data["benefits"][:2]
+    ]
+
+    return data
 
 
-def wrap_text(draw, text, font, max_width):
+# ---------------- ФОН И ДИЗАЙН ----------------
+
+def make_gradient(width, height, color_a, color_b):
+    image = Image.new("RGB", (width, height))
+    pixels = image.load()
+
+    for y in range(height):
+        t = y / max(1, height - 1)
+
+        color = tuple(
+            int(color_a[i] * (1 - t) + color_b[i] * t)
+            for i in range(3)
+        )
+
+        for x in range(width):
+            pixels[x, y] = color
+
+    return image.convert("RGBA")
+
+
+def rounded(draw, box, radius, fill, outline=None, width=1):
+    draw.rounded_rectangle(
+        box,
+        radius=radius,
+        fill=fill,
+        outline=outline,
+        width=width
+    )
+
+
+def wrap_text(draw, text, selected_font, max_width):
     words = str(text).split()
     lines = []
     current = ""
@@ -212,7 +253,7 @@ def wrap_text(draw, text, font, max_width):
     for word in words:
         test = (current + " " + word).strip()
 
-        if draw.textbbox((0, 0), test, font=font)[2] <= max_width:
+        if draw.textbbox((0, 0), test, font=selected_font)[2] <= max_width:
             current = test
         else:
             if current:
@@ -225,144 +266,259 @@ def wrap_text(draw, text, font, max_width):
     return lines
 
 
-def draw_wrapped(draw, text, x, y, font, color, max_width):
-    for line in wrap_text(draw, text, font, max_width):
-        draw.text((x, y), line, font=font, fill=color)
-        box = draw.textbbox((x, y), line, font=font)
+def draw_text_block(
+    draw, text, x, y, selected_font,
+    color, max_width, max_lines=3
+):
+    lines = wrap_text(
+        draw, text, selected_font, max_width
+    )[:max_lines]
+
+    for line in lines:
+        draw.text(
+            (x, y),
+            line,
+            font=selected_font,
+            fill=color
+        )
+        box = draw.textbbox((x, y), line, font=selected_font)
         y += box[3] - box[1] + 8
 
     return y
 
 
-def draw_counter(image, scene):
-    draw = ImageDraw.Draw(image, "RGBA")
-
-    if scene == "bathroom":
-        top = (215, 210, 200, 255)
-        bottom = (145, 140, 135, 255)
-    elif scene == "electronics":
-        top = (65, 75, 90, 255)
-        bottom = (25, 30, 42, 255)
-    elif scene == "beauty":
-        top = (220, 195, 190, 255)
-        bottom = (155, 125, 125, 255)
-    else:
-        top = (175, 165, 150, 255)
-        bottom = (95, 90, 85, 255)
-
-    draw.rectangle((0, 1090, 1200, 1600), fill=bottom)
-    draw.rectangle((0, 1090, 1200, 1110), fill=top)
-    draw.line(
-        (0, 1110, 1200, 1110),
-        fill=(255, 255, 255, 110),
-        width=3
-    )
-
-
 def create_card(product, data):
-    scene = data.get("scene", "home")
-    if scene not in SCENES:
-        scene = "home"
+    W, H = 1200, 1600
 
-    background = ImageOps.fit(
-        download_scene(scene),
-        (1200, 1600)
-    ).convert("RGBA")
+    palette = PALETTES.get(
+        data.get("category", "other"),
+        PALETTES["other"]
+    )
 
-    shade = Image.new("RGBA", background.size, (0, 0, 0, 25))
-    background = Image.alpha_composite(background, shade)
+    # Яркий индивидуальный фон
+    canvas = make_gradient(
+        W, H,
+        palette["a"],
+        palette["b"]
+    )
 
-    draw_counter(background, scene)
+    draw = ImageDraw.Draw(canvas, "RGBA")
 
-    product.thumbnail((560, 850), Image.Resampling.LANCZOS)
+    # Декоративные фигуры
+    draw.ellipse(
+        (750, -180, 1370, 440),
+        fill=(*palette["accent"], 55)
+    )
+    draw.ellipse(
+        (-260, 850, 420, 1530),
+        fill=(255, 255, 255, 25)
+    )
+    draw.ellipse(
+        (850, 1050, 1450, 1650),
+        fill=(255, 255, 255, 20)
+    )
 
-    x = 1200 - product.width - 55
-    y = 1100 - product.height
+    # Верхний ярлык
+    rounded(
+        draw,
+        (55, 55, 420, 125),
+        28,
+        (255, 255, 255, 235)
+    )
 
+    draw.text(
+        (82, 72),
+        "ТОВАР ДНЯ",
+        font=font(30, True),
+        fill=palette["a"]
+    )
+
+    # Заголовок
+    title = data["title"][:55]
+
+    draw_text_block(
+        draw,
+        title,
+        60, 170,
+        font(57, True),
+        "white",
+        1080,
+        2
+    )
+
+    draw_text_block(
+        draw,
+        data["subtitle"],
+        65, 315,
+        font(27),
+        (255, 255, 255, 240),
+        1050,
+        2
+    )
+
+    # Светлая область для товара
+    rounded(
+        draw,
+        (420, 440, 1145, 1300),
+        48,
+        (255, 255, 255, 240)
+    )
+
+    # Товар вырезан автоматически и не перерисовывается
+    product = product.copy()
+    product.thumbnail(
+        (670, 790),
+        Image.Resampling.LANCZOS
+    )
+
+    x = 420 + (725 - product.width) // 2
+    y = 475 + (790 - product.height) // 2
+
+    # Мягкая тень
     alpha = product.getchannel("A")
-    shadow = Image.new("RGBA", product.size, (0, 0, 0, 0))
-    shadow.putalpha(alpha.filter(ImageFilter.GaussianBlur(24)))
 
-    shadow_layer = Image.new("RGBA", background.size, (0, 0, 0, 0))
-    shadow_layer.alpha_composite(shadow, (x + 15, y + 22))
+    shadow = Image.new(
+        "RGBA",
+        product.size,
+        (0, 0, 0, 0)
+    )
 
-    background = Image.alpha_composite(background, shadow_layer)
-    background.alpha_composite(product, (x, y))
+    shadow.putalpha(
+        alpha.filter(
+            ImageFilter.GaussianBlur(22)
+        )
+    )
 
-    draw = ImageDraw.Draw(background)
+    shadow_layer = Image.new(
+        "RGBA",
+        canvas.size,
+        (0, 0, 0, 0)
+    )
 
-    draw.rounded_rectangle(
-        (35, 35, 1165, 155),
-        radius=28,
-        fill=(12, 18, 30, 220)
+    shadow_layer.alpha_composite(
+        shadow,
+        (x + 12, y + 20)
+    )
+
+    canvas = Image.alpha_composite(
+        canvas,
+        shadow_layer
+    )
+
+    canvas.alpha_composite(
+        product,
+        (x, y)
+    )
+
+    draw = ImageDraw.Draw(canvas, "RGBA")
+
+    # Блок характеристик
+    rounded(
+        draw,
+        (55, 460, 390, 1050),
+        35,
+        (255, 255, 255, 245)
     )
 
     draw.text(
-        (65, 55),
-        str(data.get("title", "ТОВАР"))[:50],
-        font=get_font(40, True),
-        fill="white"
-    )
-
-    draw.text(
-        (68, 112),
-        str(data.get("subtitle", ""))[:100],
-        font=get_font(21),
-        fill=(220, 230, 245)
-    )
-
-    draw.rounded_rectangle(
-        (35, 390, 590, 1010),
-        radius=32,
-        fill=(10, 17, 30, 220),
-        outline=(255, 255, 255, 65),
-        width=2
-    )
-
-    draw.text(
-        (75, 430),
+        (82, 495),
         "ОСОБЕННОСТИ",
-        font=get_font(29, True),
-        fill=(120, 220, 255)
+        font=font(25, True),
+        fill=palette["a"]
     )
 
-    y = 500
+    characteristics = data["characteristics"]
 
-    for item in data.get("characteristics", [])[:3]:
-        draw.ellipse((75, y + 8, 95, y + 28), fill=(90, 210, 255))
-        y = draw_wrapped(
-            draw, item, 115, y, get_font(22), "white", 430
-        ) + 35
+    if not characteristics:
+        characteristics = [
+            "Технические характеристики не указаны на фото"
+        ]
 
-    y += 15
+    y = 565
 
-    if y < 900:
-        draw.text(
-            (75, y),
-            "ПРЕИМУЩЕСТВА",
-            font=get_font(25, True),
-            fill=(120, 220, 255)
+    for item in characteristics[:4]:
+        rounded(
+            draw,
+            (78, y + 2, 112, y + 36),
+            12,
+            palette["a"]
         )
 
-        y += 55
+        draw.text(
+            (86, y + 4),
+            "✓",
+            font=font(21, True),
+            fill="white"
+        )
 
-        for item in data.get("benefits", [])[:2]:
-            if y > 960:
-                break
+        y = draw_text_block(
+            draw,
+            item,
+            130,
+            y,
+            font(20, True),
+            (35, 40, 60),
+            225,
+            3
+        ) + 28
 
-            draw.text(
-                (75, y),
-                "✓",
-                font=get_font(23, True),
-                fill=(100, 230, 170)
-            )
+        if y > 970:
+            break
 
-            y = draw_wrapped(
-                draw, item, 115, y, get_font(20), "white", 430
-            ) + 18
+    # Нижний блок преимуществ
+    rounded(
+        draw,
+        (55, 1360, 1145, 1530),
+        35,
+        (255, 255, 255, 245)
+    )
 
+    draw.text(
+        (85, 1385),
+        "ПОЧЕМУ ВЫБИРАЮТ ЭТОТ ТОВАР",
+        font=font(27, True),
+        fill=palette["a"]
+    )
+
+    benefits = data["benefits"]
+
+    if not benefits:
+        benefits = [
+            "Товар представлен на фотографии"
+        ]
+
+    positions = [90, 620]
+
+    for index, item in enumerate(benefits[:2]):
+        bx = positions[index]
+
+        draw.ellipse(
+            (bx, 1450, bx + 38, 1488),
+            fill=palette["a"]
+        )
+
+        draw.text(
+            (bx + 8, 1451),
+            "✓",
+            font=font(23, True),
+            fill="white"
+        )
+
+        draw_text_block(
+            draw,
+            item,
+            bx + 52,
+            1450,
+            font(19, True),
+            (40, 45, 65),
+            420,
+            2
+        )
+
+    # Сохранение
     output = io.BytesIO()
-    background.convert("RGB").save(
+
+    canvas.convert("RGB").save(
         output,
         format="JPEG",
         quality=94,
@@ -372,102 +528,41 @@ def create_card(product, data):
     return output.getvalue()
 
 
-def create_original_photo_card(photo_bytes, data):
-    # Если фон не просили удалять, используем исходное фото.
-    original = Image.open(
-        io.BytesIO(photo_bytes)
-    ).convert("RGB")
-
-    canvas = ImageOps.fit(
-        original,
-        (1200, 1600)
-    ).convert("RGBA")
-
-    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-
-    draw.rounded_rectangle(
-        (35, 35, 1165, 175),
-        radius=28,
-        fill=(12, 18, 30, 215)
-    )
-
-    draw.text(
-        (65, 55),
-        str(data.get("title", "ТОВАР"))[:50],
-        font=get_font(40, True),
-        fill="white"
-    )
-
-    draw.text(
-        (68, 115),
-        str(data.get("subtitle", ""))[:100],
-        font=get_font(21),
-        fill=(220, 230, 245)
-    )
-
-    draw.rounded_rectangle(
-        (35, 1120, 1165, 1555),
-        radius=30,
-        fill=(10, 17, 30, 220)
-    )
-
-    y = 1160
-
-    draw.text(
-        (75, y),
-        "ОСОБЕННОСТИ",
-        font=get_font(27, True),
-        fill=(120, 220, 255)
-    )
-
-    y += 55
-
-    for item in data.get("characteristics", [])[:3]:
-        y = draw_wrapped(
-            draw, item, 80, y, get_font(21), "white", 1030
-        ) + 12
-
-    canvas = Image.alpha_composite(canvas, overlay)
-
-    output = io.BytesIO()
-    canvas.convert("RGB").save(
-        output,
-        format="JPEG",
-        quality=94
-    )
-
-    return output.getvalue()
-
+# ---------------- СОЗДАНИЕ КАРТОЧКИ ----------------
 
 async def build_card(photo_bytes, prompt):
-    data = await asyncio.to_thread(
-        analyze_product, photo_bytes, prompt
+    # Анализ товара и удаление фона запускаются параллельно
+    data, product = await asyncio.gather(
+        asyncio.to_thread(
+            analyze_product,
+            photo_bytes,
+            prompt
+        ),
+        asyncio.to_thread(
+            remove_background,
+            photo_bytes
+        )
     )
 
-    if wants_background_removal(prompt):
-        product = await asyncio.to_thread(
-            remove_background, photo_bytes
-        )
-        result = await asyncio.to_thread(
-            create_card, product, data
-        )
-    else:
-        result = await asyncio.to_thread(
-            create_original_photo_card, photo_bytes, data
-        )
+    result = await asyncio.to_thread(
+        create_card,
+        product,
+        data
+    )
 
     return result
 
 
+# ---------------- TELEGRAM ----------------
+
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer(
-        "Привет! Я создаю рекламные карточки товаров.\n\n"
-        "1. Отправь фотографию.\n"
-        "2. Напиши пожелания к карточке.\n\n"
-        "Если хочешь удалить фон, напиши: «Убери задний фон».\n"
-        "Без этой команды я сохраню исходный фон."
+        "Привет! Я создаю яркие рекламные карточки товаров.\n\n"
+        "1. Отправь фотографию товара.\n"
+        "2. Напиши, какой дизайн хочешь.\n\n"
+        "Я сам удалю фон, определю категорию "
+        "и создам инфографику."
     )
 
 
@@ -475,24 +570,80 @@ async def start(message: Message):
 async def receive_photo(message: Message):
     try:
         photo = message.photo[-1]
+
         file = await bot.get_file(photo.file_id)
 
         buffer = io.BytesIO()
+
         await bot.download_file(
             file.file_path,
             destination=buffer
         )
 
-        user_photos[message.from_user.id] = buffer.getvalue()
+        user_id = message.from_user.id
+        user_photos[user_id] = buffer.getvalue()
 
-        await message.answer(
-            "Фото получил! Напиши пожелания к карточке.\n"
-            "Если нужно удалить фон, скажи об этом."
-        )
+        if message.caption:
+            await message.answer(
+                "Фото получил! Начинаю создавать карточку..."
+            )
+
+            await process_card(
+                message,
+                message.caption
+            )
+        else:
+            await message.answer(
+                "Фото получил! Теперь напиши пожелания "
+                "к дизайну карточки.\n\n"
+                "Например: «Яркая инфографика, "
+                "крупный товар, красивые характеристики»."
+            )
 
     except Exception:
         logging.exception("Ошибка получения фото")
-        await message.answer("Не удалось получить фотографию.")
+        await message.answer(
+            "Не удалось получить фотографию."
+        )
+
+
+async def process_card(message: Message, prompt: str):
+    user_id = message.from_user.id
+
+    if user_id not in user_photos:
+        await message.answer(
+            "Сначала отправь фотографию товара."
+        )
+        return
+
+    status = await message.answer(
+        "Анализирую товар, автоматически удаляю фон "
+        "и создаю инфографику. Это может занять несколько минут..."
+    )
+
+    try:
+        result = await build_card(
+            user_photos[user_id],
+            prompt
+        )
+
+        await message.answer_photo(
+            BufferedInputFile(
+                result,
+                filename="marketplace_card.jpg"
+            ),
+            caption="Готово! Твоя карточка создана."
+        )
+
+        await status.delete()
+
+    except Exception as error:
+        logging.exception("Ошибка создания карточки")
+
+        await status.edit_text(
+            "Не получилось создать карточку.\n\n"
+            f"Ошибка: {str(error)[:700]}"
+        )
 
 
 @dp.message(F.text)
@@ -500,59 +651,28 @@ async def receive_text(message: Message):
     user_id = message.from_user.id
 
     if user_id not in user_photos:
-        await message.answer("Сначала отправь фотографию товара.")
+        await message.answer(
+            "Сначала отправь фотографию товара."
+        )
         return
 
-    prompt = message.text.strip()
-    status = await message.answer("Начинаю обработку фотографии...")
+    await process_card(
+        message,
+        message.text.strip()
+    )
 
-    try:
-        if wants_background_removal(prompt):
-            product = await asyncio.to_thread(
-                remove_background,
-                user_photos[user_id]
-            )
 
-            output = io.BytesIO()
-            product.save(output, format="PNG")
-
-            await message.answer_document(
-                BufferedInputFile(
-                    output.getvalue(),
-                    filename="product_without_background.png"
-                ),
-                caption="Готово! Фон удалён. Это PNG с прозрачностью."
-            )
-
-        else:
-            result = await build_card(
-                user_photos[user_id],
-                prompt
-            )
-
-            await message.answer_photo(
-                BufferedInputFile(
-                    result,
-                    filename="product_card.jpg"
-                ),
-                caption="Готово! Карточка создана. Исходный фон сохранён."
-            )
-
-        await status.delete()
-
-    except Exception as error:
-        logging.exception("Ошибка обработки")
-
-        await status.edit_text(
-            "Не получилось обработать фото.\n"
-            f"Ошибка: {str(error)[:700]}"
-        )
-
+# ---------------- ЗАПУСК ----------------
 
 async def main():
     logging.info("Marketplace bot started")
-    await bot.delete_webhook(drop_pending_updates=True)
+
+    await bot.delete_webhook(
+        drop_pending_updates=True
+    )
+
     logging.info("Запускаю Telegram polling")
+
     await dp.start_polling(bot)
 
 
