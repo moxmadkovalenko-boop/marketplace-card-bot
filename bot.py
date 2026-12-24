@@ -18,7 +18,13 @@ logging.basicConfig(level=logging.INFO)
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-MODEL = "gemini-2.5-flash"
+MODEL = "gemini-3.5-flash-lite"
+
+if not BOT_TOKEN:
+    raise RuntimeError("Не найден BOT_TOKEN")
+
+if not GEMINI_API_KEY:
+    raise RuntimeError("Не найден GEMINI_API_KEY")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -47,30 +53,29 @@ def analyze_product(image_bytes, user_prompt):
     client = genai.Client(api_key=GEMINI_API_KEY)
 
     instructions = f"""
-    Ты профессиональный дизайнер карточек Wildberries и Ozon.
+Ты профессиональный дизайнер карточек Wildberries и Ozon.
 
-    Проанализируй фотографию товара и пожелания пользователя.
+Проанализируй фотографию товара и пожелания пользователя.
 
-    Пожелания:
-    {user_prompt}
+Пожелания:
+{user_prompt}
 
-    Верни только JSON следующего формата:
-    {{
-      "title": "Короткий заголовок товара",
-      "subtitle": "Продающий подзаголовок",
-      "benefits": [
-        "Преимущество 1",
-        "Преимущество 2",
-        "Преимущество 3"
-      ],
-      "specs": "Краткая характеристика",
-      "accent": "#55B8FF"
-    }}
+Верни только JSON:
+{{
+  "title": "Короткий заголовок товара",
+  "subtitle": "Продающий подзаголовок",
+  "benefits": [
+    "Преимущество 1",
+    "Преимущество 2",
+    "Преимущество 3"
+  ],
+  "specs": "Краткая характеристика"
+}}
 
-    Не выдумывай характеристики.
-    Не приписывай товару свойства, которых нельзя подтвердить.
-    Пиши по-русски.
-    """
+Не выдумывай характеристики.
+Не приписывай товару свойства, которых нельзя подтвердить.
+Пиши по-русски.
+"""
 
     response = client.models.generate_content(
         model=MODEL,
@@ -154,7 +159,6 @@ def create_card(image_bytes, data):
     y = (700 - product.height) // 2
 
     frame.paste(product, (x, y))
-
     image.paste(frame, (75, 280))
 
     draw = ImageDraw.Draw(image)
@@ -211,7 +215,7 @@ async def start(message: Message):
     await message.answer(
         "Привет! Я создаю профессиональные карточки товаров.\n\n"
         "1. Отправь фотографию товара.\n"
-        "2. Следующим сообщением отправь описание желаемого дизайна.\n"
+        "2. Следующим сообщением отправь описание дизайна.\n"
         "3. Я создам карточку для Wildberries и Ozon."
     )
 
@@ -219,7 +223,6 @@ async def start(message: Message):
 @dp.message(F.photo)
 async def receive_photo(message: Message):
     user_id = message.from_user.id
-
     photos[user_id] = message.photo[-1].file_id
 
     await message.answer(
@@ -233,10 +236,6 @@ async def receive_prompt(message: Message):
 
     if user_id not in photos:
         await message.answer("Сначала отправь фотографию товара.")
-        return
-
-    if not GEMINI_API_KEY:
-        await message.answer("Не найден GEMINI_API_KEY в GitHub Secrets.")
         return
 
     await message.answer("Анализирую товар и создаю карточку...")
@@ -269,7 +268,6 @@ async def receive_prompt(message: Message):
 
     except Exception as error:
         traceback.print_exc()
-
         logging.exception("BOT ERROR")
 
         error_text = f"{type(error).__name__}: {error}"
@@ -281,14 +279,7 @@ async def receive_prompt(message: Message):
 
 
 async def main():
-    if not BOT_TOKEN:
-        raise RuntimeError("Не найден BOT_TOKEN")
-
-    if not GEMINI_API_KEY:
-        raise RuntimeError("Не найден GEMINI_API_KEY")
-
     logging.info("Marketplace Bot started")
-
     await dp.start_polling(bot)
 
 
