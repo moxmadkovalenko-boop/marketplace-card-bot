@@ -9,7 +9,7 @@ import time
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
-from aiogram.types import Message
+from aiogram.types import Message, BufferedInputFile
 from PIL import Image, ImageDraw, ImageFont
 from google import genai
 from google.genai import types
@@ -51,9 +51,9 @@ def analyze_product(image_bytes, user_prompt):
     instructions = f"""
 Ты профессиональный дизайнер карточек Wildberries и Ozon.
 
-Проанализируй фотографию товара.
+Проанализируй фотографию товара и пожелания пользователя.
 
-Пожелания пользователя:
+Пожелания:
 {user_prompt}
 
 Верни только JSON:
@@ -69,6 +69,7 @@ def analyze_product(image_bytes, user_prompt):
 }}
 
 Не выдумывай характеристики.
+Не приписывай товару неподтверждённые свойства.
 Пиши по-русски.
 """
 
@@ -120,6 +121,7 @@ def create_card(image_bytes, data):
 
     for y in range(height):
         t = y / height
+
         for x in range(width):
             pixels[x, y] = (
                 int(10 + 20 * t),
@@ -240,7 +242,7 @@ async def start(message: Message):
     await message.answer(
         "Привет! Я создаю карточки товаров для Wildberries и Ozon.\n\n"
         "1. Отправь фотографию товара.\n"
-        "2. Отправь короткий промт с пожеланиями.\n"
+        "2. Отправь описание дизайна.\n"
         "3. Получи готовую карточку!"
     )
 
@@ -251,7 +253,7 @@ async def receive_photo(message: Message):
     photos[user_id] = message.photo[-1].file_id
 
     await message.answer(
-        "Фото получил! Теперь отправь описание дизайна карточки."
+        "Фото получил! Теперь отправь промт с дизайном карточки."
     )
 
 
@@ -264,8 +266,7 @@ async def receive_prompt(message: Message):
         return
 
     await message.answer(
-        "Анализирую товар и создаю карточку. "
-        "Если сервер занят, попробую ещё раз..."
+        "Анализирую товар и создаю карточку..."
     )
 
     try:
@@ -292,8 +293,13 @@ async def receive_prompt(message: Message):
             data
         )
 
+        photo_file = BufferedInputFile(
+            card.getvalue(),
+            filename="product_card.jpg"
+        )
+
         await message.answer_photo(
-            photo=card,
+            photo=photo_file,
             caption="Ваша карточка товара готова!"
         )
 
