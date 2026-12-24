@@ -6,6 +6,7 @@ import json
 import random
 import asyncio
 import logging
+import requests
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message, BufferedInputFile
@@ -14,24 +15,19 @@ from aiogram.filters import CommandStart
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 from google import genai
 from google.genai import types
-from rembg import remove
 
 
 # =========================
-# НАСТРОЙКИ
+# SETTINGS
 # =========================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 TEXT_MODEL = "gemini-3.5-flash-lite"
-IMAGE_MODEL = "gemini-3.1-flash-image"
 
-if not BOT_TOKEN:
-    raise RuntimeError("Не найден BOT_TOKEN")
-
-if not GEMINI_API_KEY:
-    raise RuntimeError("Не найден GEMINI_API_KEY")
+if not BOT_TOKEN or not GEMINI_API_KEY:
+    raise RuntimeError("Проверь BOT_TOKEN и GEMINI_API_KEY")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -44,45 +40,63 @@ user_photos = {}
 
 
 # =========================
-# ФОНЫ И КОМПОЗИЦИИ
+# BEAUTIFUL BACKGROUNDS
 # =========================
 
-LOCATIONS = [
-    "beautiful tropical beach with turquoise water",
-    "luxury modern villa with panoramic windows",
-    "green forest with soft sunlight",
-    "mountain lake surrounded by mountains",
-    "premium minimalist interior",
-    "luxury flower garden",
-    "modern city street at golden hour",
-    "snowy mountain landscape",
-    "beautiful seaside sunset",
-    "luxury stone terrace",
-    "waterfall surrounded by green nature",
-    "elegant marble interior",
-    "desert landscape with warm sunlight",
-    "modern architectural background",
-    "luxury outdoor swimming pool"
+BACKGROUNDS = [
+    {
+        "name": "Пляж",
+        "words": ["пляж", "море", "океан", "берег"],
+        "url": "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=1200&q=85"
+    },
+    {
+        "name": "Горы",
+        "words": ["горы", "гора", "озеро"],
+        "url": "https://images.unsplash.com/photo-1464822759023-fed622ff2c3b?w=1200&q=85"
+    },
+    {
+        "name": "Лес",
+        "words": ["лес", "природа", "деревья"],
+        "url": "https://images.unsplash.com/photo-1448375240586-882707db888b?w=1200&q=85"
+    },
+    {
+        "name": "Вилла",
+        "words": ["вилла", "дом", "роскошь", "люкс"],
+        "url": "https://images.unsplash.com/photo-1600607687939-ce8a6c25118c?w=1200&q=85"
+    },
+    {
+        "name": "Цветочный сад",
+        "words": ["сад", "цветы", "цветочный"],
+        "url": "https://images.unsplash.com/photo-1490750967868-88aa4486c946?w=1200&q=85"
+    },
+    {
+        "name": "Город",
+        "words": ["город", "улица", "небоскрёб"],
+        "url": "https://images.unsplash.com/photo-1519501025264-65ba15a82390?w=1200&q=85"
+    },
+    {
+        "name": "Закат",
+        "words": ["закат", "солнце", "вечер"],
+        "url": "https://images.unsplash.com/photo-1500530855697-b586d89ba3ee?w=1200&q=85"
+    },
+    {
+        "name": "Современный интерьер",
+        "words": ["интерьер", "комната", "квартира"],
+        "url": "https://images.unsplash.com/photo-1600210492486-724fe5c67fb0?w=1200&q=85"
+    },
+    {
+        "name": "Водопад",
+        "words": ["водопад", "вода"],
+        "url": "https://images.unsplash.com/photo-1432405972618-c60b0225b8f9?w=1200&q=85"
+    }
 ]
 
-COMPOSITIONS = [
-    "product positioned in the center",
-    "product positioned slightly to the right",
-    "product positioned slightly to the left",
-    "product shown in a premium close-up composition",
-    "product placed on an elegant pedestal",
-    "product positioned diagonally in a dynamic composition",
-    "product floating visually above a subtle platform"
-]
-
 
 # =========================
-# ШРИФТЫ
+# FONTS
 # =========================
 
-def get_font(size, bold=False):
-    paths = []
-
+def font(size, bold=False):
     if bold:
         paths = [
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -102,10 +116,10 @@ def get_font(size, bold=False):
 
 
 # =========================
-# ЗАПРОС К GEMINI
+# GEMINI TEXT
 # =========================
 
-def ask_text_model(contents):
+def ask_gemini(contents):
     last_error = None
 
     for attempt in range(3):
@@ -118,55 +132,50 @@ def ask_text_model(contents):
             if response.text:
                 return response.text
 
-            raise RuntimeError("ИИ не вернул текст")
+            raise RuntimeError("Пустой ответ Gemini")
 
         except Exception as error:
             last_error = error
-            logging.warning(
-                "Text request attempt %s: %s",
-                attempt + 1,
-                error
-            )
+            logging.warning("Gemini attempt %s: %s", attempt + 1, error)
 
     raise RuntimeError(str(last_error))
 
 
 # =========================
-# АНАЛИЗ ТОВАРА
+# PRODUCT ANALYSIS
 # =========================
 
-def analyze_product(photo_bytes, user_prompt):
-    prompt = f"""
-Ты профессиональный маркетолог маркетплейсов Wildberries и Ozon.
+def analyze_product(photo_bytes):
+    prompt = """
+Ты эксперт по карточкам Wildberries и Ozon.
 
-Проанализируй фотографию товара.
+Внимательно изучи фотографию товара.
 
-Пользовательский запрос:
-{user_prompt}
+Верни только JSON:
 
-ВАЖНО:
-- Описывай только то, что действительно видно.
-- Не придумывай характеристики.
-- Не выдумывай объём, мощность, материал, комплектацию.
-- Не придумывай скидки и гарантии.
-- Не добавляй неподтверждённые преимущества.
-- Сделай короткий продающий текст.
-- Пиши на русском языке.
+{
+  "title": "Название товара",
+  "subtitle": "Короткий рекламный заголовок",
+  "characteristics": [
+    "Видимая характеристика 1",
+    "Видимая характеристика 2",
+    "Видимая характеристика 3"
+  ],
+  "benefits": [
+    "Преимущество 1",
+    "Преимущество 2"
+  ],
+  "footer": "Короткая рекламная фраза"
+}
 
-Верни только JSON следующего вида:
-
-{{
-"title": "Короткое название товара",
-"subtitle": "Короткий рекламный заголовок",
-"benefits": [
-"Преимущество 1",
-"Преимущество 2",
-"Преимущество 3"
-],
-"footer": "Короткая фраза"
-}}
-
-Если характеристика неизвестна, не указывай её.
+Правила:
+- Используй только информацию, которую можно подтвердить по фото.
+- Читай надписи на упаковке, если они видны.
+- Не придумывай мощность, объём, материал, размеры и комплектацию.
+- Если характеристика неизвестна, не указывай её.
+- Пиши грамотно на русском языке.
+- Не повторяй одно и то же.
+- Не добавляй выдуманные скидки и гарантии.
 """
 
     contents = [
@@ -177,284 +186,213 @@ def analyze_product(photo_bytes, user_prompt):
         prompt
     ]
 
-    result = ask_text_model(contents)
+    result = ask_gemini(contents)
 
     match = re.search(r"\{.*\}", result, re.S)
 
     if not match:
-        raise RuntimeError("Не удалось разобрать описание товара")
+        raise RuntimeError("Не удалось прочитать характеристики")
 
     data = json.loads(match.group())
 
     return {
         "title": str(data.get("title", "Товар"))[:65],
         "subtitle": str(data.get("subtitle", ""))[:100],
-        "benefits": [
-            str(item)[:75]
-            for item in data.get("benefits", [])[:3]
+        "characteristics": [
+            str(x)[:90] for x in data.get("characteristics", [])[:3]
         ],
-        "footer": str(data.get("footer", ""))[:80]
+        "benefits": [
+            str(x)[:90] for x in data.get("benefits", [])[:2]
+        ],
+        "footer": str(data.get("footer", ""))[:90]
     }
 
 
 # =========================
-# ГОЛОСОВОЙ ЗАПРОС
+# BACKGROUND DOWNLOAD
 # =========================
 
-def voice_to_text(audio_bytes):
-    contents = [
-        types.Part.from_bytes(
-            data=audio_bytes,
-            mime_type="audio/ogg"
-        ),
-        """
-Распознай речь пользователя.
-Верни только точный текст сказанного.
-Не добавляй пояснений.
-"""
-    ]
+def download_background(user_prompt):
+    prompt = (user_prompt or "").lower()
 
-    return ask_text_model(contents).strip()
+    selected = None
 
+    for item in BACKGROUNDS:
+        if any(word in prompt for word in item["words"]):
+            selected = item
+            break
 
-# =========================
-# СОЗДАНИЕ ФОНА
-# =========================
+    if selected is None:
+        selected = random.choice(BACKGROUNDS)
 
-def generate_background(user_prompt):
-    location = None
+    try:
+        response = requests.get(
+            selected["url"],
+            timeout=20,
+            headers={"User-Agent": "MarketplaceCardBot/1.0"}
+        )
+        response.raise_for_status()
 
-    if user_prompt:
-        location = user_prompt.strip()
+        image = Image.open(
+            io.BytesIO(response.content)
+        ).convert("RGB")
 
-    if not location or len(location) < 3:
-        location = random.choice(LOCATIONS)
+        return image, selected["name"]
 
-    composition = random.choice(COMPOSITIONS)
+    except Exception as error:
+        logging.warning("Background download failed: %s", error)
 
-    prompt = f"""
-Create a premium photorealistic vertical 3:4 background
-for a professional e-commerce product advertising card.
+        # Красивый запасной фон
+        image = Image.new("RGB", (1200, 1600), (35, 45, 65))
+        draw = ImageDraw.Draw(image)
 
-SCENE:
-{location}
+        for y in range(1600):
+            value = int(35 + 55 * y / 1600)
+            draw.line((0, y, 1200, y), fill=(value, value + 8, value + 25))
 
-STYLE:
-Luxury commercial product photography.
-Realistic professional studio lighting.
-Beautiful depth and atmosphere.
-High-end advertising campaign.
-Natural shadows and realistic materials.
-Clean composition and premium color grading.
-
-COMPOSITION:
-{composition}
-
-VERY IMPORTANT:
-- Generate ONLY the environment and background.
-- Do NOT generate any product.
-- Do NOT generate objects that look like products.
-- Do NOT generate text, letters, logos, labels or watermarks.
-- Leave a clear central area for placing a real product later.
-- The background must look realistic and beautiful.
-- Avoid clutter.
-- Vertical 3:4 image.
-"""
-
-    last_error = None
-
-    for attempt in range(2):
-        try:
-            response = client.models.generate_content(
-                model=IMAGE_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_modalities=["IMAGE"],
-                    image_config=types.ImageConfig(
-                        aspect_ratio="3:4"
-                    )
-                )
-            )
-
-            for candidate in response.candidates or []:
-                for part in candidate.content.parts or []:
-                    if part.inline_data and part.inline_data.data:
-                        return part.inline_data.data
-
-            raise RuntimeError("ИИ не вернул изображение фона")
-
-        except Exception as error:
-            last_error = error
-            logging.warning(
-                "Background attempt %s: %s",
-                attempt + 1,
-                error
-            )
-
-    raise RuntimeError(str(last_error))
+        return image, "Премиальный фон"
 
 
 # =========================
-# УДАЛЕНИЕ СТАРОГО ФОНА
+# CARD DESIGN
 # =========================
 
-def cut_out_product(photo_bytes):
-    """
-    Удаляет фон с фотографии.
-    Сам товар не перерисовывается.
-    """
+def rounded_image(image, radius):
+    mask = Image.new("L", image.size, 0)
+    draw = ImageDraw.Draw(mask)
 
-    result = remove(photo_bytes)
+    draw.rounded_rectangle(
+        (0, 0, image.width - 1, image.height - 1),
+        radius=radius,
+        fill=255
+    )
 
-    product = Image.open(
-        io.BytesIO(result)
-    ).convert("RGBA")
+    result = image.convert("RGBA")
+    result.putalpha(mask)
 
-    return product
+    return result
 
 
-# =========================
-# ПОДГОТОВКА КАРТОЧКИ
-# =========================
-
-def make_card(background_bytes, product, data):
-    background = Image.open(
-        io.BytesIO(background_bytes)
-    ).convert("RGB")
-
+def make_card(photo_bytes, background, data, location):
     background = background.resize(
         (1200, 1600),
         Image.Resampling.LANCZOS
+    ).convert("RGBA")
+
+    # Лёгкое затемнение для читаемости
+    dark = Image.new("RGBA", background.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(dark)
+
+    draw.rectangle(
+        (0, 0, 1200, 1600),
+        fill=(0, 0, 0, 45)
     )
 
-    # Затемнение нижней части под текст
-    overlay = Image.new("RGBA", background.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
+    background = Image.alpha_composite(background, dark)
 
-    for y in range(1050, 1600):
-        alpha = int(150 * (y - 1050) / 550)
-        draw.line(
-            (0, y, 1200, y),
-            fill=(0, 0, 0, alpha)
-        )
+    # Верхний заголовок
+    draw = ImageDraw.Draw(background)
 
-    background = Image.alpha_composite(
-        background.convert("RGBA"),
-        overlay
+    draw.rounded_rectangle(
+        (45, 45, 1155, 175),
+        radius=30,
+        fill=(15, 20, 30, 185)
     )
 
-    # Подготовка настоящего товара
-    product.thumbnail((790, 970), Image.Resampling.LANCZOS)
-
-    # Тень под товаром
-    alpha = product.getchannel("A")
-
-    shadow = Image.new(
-        "RGBA",
-        product.size,
-        (0, 0, 0, 0)
+    draw.text(
+        (85, 65),
+        data["title"],
+        font=font(48, True),
+        fill="white"
     )
 
-    shadow.putalpha(
-        alpha.point(lambda value: int(value * 0.35))
+    draw.text(
+        (85, 125),
+        data["subtitle"],
+        font=font(26),
+        fill=(230, 235, 245)
     )
 
-    shadow = shadow.filter(
-        ImageFilter.GaussianBlur(24)
+    # Исходное фото сохраняется целиком.
+    # Фон внутри исходной фотографии не удаляется.
+    product = Image.open(
+        io.BytesIO(photo_bytes)
+    ).convert("RGB")
+
+    product.thumbnail((930, 820), Image.Resampling.LANCZOS)
+
+    # Белая панель под фото
+    panel = Image.new("RGBA", (1010, 900), (255, 255, 255, 255))
+
+    px = (1010 - product.width) // 2
+    py = (900 - product.height) // 2
+
+    panel.alpha_composite(
+        product.convert("RGBA"),
+        (px, py)
     )
 
-    # Разные позиции товара
-    positions = [
-        (600, 110),
-        (360, 140),
-        (500, 90),
-        (600, 180),
-        (400, 180)
-    ]
+    panel = rounded_image(panel, 35)
 
-    x, y = random.choice(positions)
-
-    shadow_x = x - product.width // 2 + 15
-    shadow_y = y + 25
-
-    product_x = x - product.width // 2
-    product_y = y
-
-    background.alpha_composite(
-        shadow,
-        (shadow_x, shadow_y)
-    )
-
-    background.alpha_composite(
-        product,
-        (product_x, product_y)
-    )
+    background.alpha_composite(panel, (95, 220))
 
     draw = ImageDraw.Draw(background)
 
-    # Заголовок
-    title_font = get_font(66, bold=True)
-    subtitle_font = get_font(35, bold=True)
-    benefit_font = get_font(29)
-    footer_font = get_font(25, bold=True)
-
-    title = data["title"]
-    subtitle = data["subtitle"]
-
-    draw.text(
-        (65, 1100),
-        title,
-        font=title_font,
-        fill="white",
-        stroke_width=2,
-        stroke_fill=(0, 0, 0, 100)
+    # Нижний информационный блок
+    draw.rounded_rectangle(
+        (45, 1160, 1155, 1550),
+        radius=35,
+        fill=(12, 18, 30, 225)
     )
 
     draw.text(
-        (65, 1190),
-        subtitle,
-        font=subtitle_font,
-        fill=(255, 255, 255)
+        (85, 1190),
+        "ХАРАКТЕРИСТИКИ",
+        font=font(34, True),
+        fill=(255, 215, 120)
     )
 
-    current_y = 1270
+    y = 1245
 
-    for benefit in data["benefits"]:
-        draw.rounded_rectangle(
-            (65, current_y, 1135, current_y + 65),
-            radius=20,
-            fill=(255, 255, 255, 225)
+    for item in data["characteristics"]:
+        draw.text(
+            (90, y),
+            "• " + item,
+            font=font(25),
+            fill="white"
         )
+        y += 48
+
+    if data["benefits"]:
+        y += 8
 
         draw.text(
-            (90, current_y + 13),
-            "✓",
-            font=get_font(30, bold=True),
-            fill=(20, 130, 80)
+            (85, y),
+            "ПРЕИМУЩЕСТВА",
+            font=font(28, True),
+            fill=(255, 215, 120)
         )
 
-        draw.text(
-            (140, current_y + 15),
-            benefit,
-            font=benefit_font,
-            fill=(30, 30, 30)
-        )
+        y += 45
 
-        current_y += 78
+        for item in data["benefits"]:
+            if y > 1485:
+                break
 
-    draw.text(
-        (65, 1530),
-        data["footer"],
-        font=footer_font,
-        fill="white"
-    )
+            draw.text(
+                (90, y),
+                "✓ " + item,
+                font=font(23),
+                fill="white"
+            )
+            y += 40
 
     output = io.BytesIO()
 
     background.convert("RGB").save(
         output,
         format="JPEG",
-        quality=94,
+        quality=92,
         optimize=True
     )
 
@@ -462,92 +400,90 @@ def make_card(background_bytes, product, data):
 
 
 # =========================
-# ОБРАБОТКА ТОВАРА
+# VOICE RECOGNITION
+# =========================
+
+def voice_to_text(audio_bytes):
+    return ask_gemini([
+        types.Part.from_bytes(
+            data=audio_bytes,
+            mime_type="audio/ogg"
+        ),
+        "Распознай голосовое сообщение. Верни только сказанный текст."
+    ]).strip()
+
+
+# =========================
+# CREATE CARD
 # =========================
 
 async def create_product_card(message, user_prompt):
     photo_bytes = user_photos.get(message.from_user.id)
 
     if not photo_bytes:
-        await message.answer(
-            "Сначала отправь фотографию товара."
-        )
+        await message.answer("Сначала отправь фото товара.")
         return
 
     status = await message.answer(
-        "Анализирую товар и создаю карточку..."
+        "Изучаю товар и оформляю красивую карточку..."
     )
 
     try:
-        # Анализ и создание фона выполняются параллельно
+        # Анализ и загрузка фона одновременно
         analysis_task = asyncio.to_thread(
-            analyze_product,
-            photo_bytes,
-            user_prompt
+            analyze_product, photo_bytes
         )
 
         background_task = asyncio.to_thread(
-            generate_background,
-            user_prompt
+            download_background, user_prompt
         )
 
-        data, background_bytes = await asyncio.gather(
+        data, (background, location) = await asyncio.gather(
             analysis_task,
             background_task
         )
 
-        # Вырезаем оригинальный товар
-        product = await asyncio.to_thread(
-            cut_out_product,
-            photo_bytes
-        )
-
-        # Собираем карточку
         result = await asyncio.to_thread(
             make_card,
-            background_bytes,
-            product,
-            data
+            photo_bytes,
+            background,
+            data,
+            location
         )
 
         await message.answer_photo(
             BufferedInputFile(
                 result,
-                filename="product_card.jpg"
+                filename="marketplace_card.jpg"
             ),
-            caption="Ваша карточка готова!"
+            caption=f"Готово! Фон: {location}"
         )
 
         await status.delete()
 
     except Exception as error:
-        logging.exception("Card generation error")
+        logging.exception("Card error")
 
         await status.edit_text(
             "Не получилось создать карточку.\n\n"
-            f"Ошибка: {str(error)[:900]}\n\n"
-            "Попробуй ещё раз позже."
+            + str(error)[:900]
         )
 
 
 # =========================
-# КОМАНДА START
+# TELEGRAM HANDLERS
 # =========================
 
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer(
-        "Привет! Я создаю профессиональные карточки товаров.\n\n"
-        "1. Отправь фотографию товара.\n"
-        "2. Напиши, какой фон и дизайн хочешь.\n"
-        "3. Я создам карточку.\n\n"
-        "Можно также отправить голосовое сообщение."
+        "Привет! Я создаю красивые карточки товаров.\n\n"
+        "1. Отправь фото товара.\n"
+        "2. Напиши, какой фон хочешь.\n"
+        "3. Получи готовую карточку с характеристиками.\n\n"
+        "Можно отправить и голосовое сообщение."
     )
 
-
-# =========================
-# ПОЛУЧЕНИЕ ФОТО
-# =========================
 
 @dp.message(F.photo)
 async def receive_photo(message: Message):
@@ -566,15 +502,10 @@ async def receive_photo(message: Message):
 
     await message.answer(
         "Фото получил!\n\n"
-        "Теперь напиши, какой дизайн хочешь.\n"
-        "Например: «Удали старый фон, сделай красивую "
-        "виллу и размести товар справа»."
+        "Напиши, какой фон хочешь.\n"
+        "Например: красивая вилла, пляж, горы или лес."
     )
 
-
-# =========================
-# ПОЛУЧЕНИЕ ТЕКСТА
-# =========================
 
 @dp.message(F.text)
 async def receive_text(message: Message):
@@ -582,37 +513,22 @@ async def receive_text(message: Message):
         return
 
     if message.from_user.id not in user_photos:
-        await message.answer(
-            "Сначала отправь фотографию товара."
-        )
+        await message.answer("Сначала отправь фото товара.")
         return
 
-    await create_product_card(
-        message,
-        message.text
-    )
+    await create_product_card(message, message.text)
 
-
-# =========================
-# ПОЛУЧЕНИЕ ГОЛОСА
-# =========================
 
 @dp.message(F.voice)
 async def receive_voice(message: Message):
     if message.from_user.id not in user_photos:
-        await message.answer(
-            "Сначала отправь фотографию товара."
-        )
+        await message.answer("Сначала отправь фото товара.")
         return
 
-    status = await message.answer(
-        "Распознаю голосовое сообщение..."
-    )
+    status = await message.answer("Распознаю голос...")
 
     try:
-        file = await bot.get_file(
-            message.voice.file_id
-        )
+        file = await bot.get_file(message.voice.file_id)
 
         buffer = io.BytesIO()
 
@@ -627,25 +543,21 @@ async def receive_voice(message: Message):
         )
 
         await status.edit_text(
-            "Понял запрос: " + recognized
+            "Понял: " + recognized
         )
 
-        await create_product_card(
-            message,
-            recognized
-        )
+        await create_product_card(message, recognized)
 
     except Exception as error:
         logging.exception("Voice error")
 
         await status.edit_text(
-            "Не получилось распознать голос.\n"
-            f"Ошибка: {str(error)[:700]}"
+            "Ошибка распознавания: " + str(error)[:700]
         )
 
 
 # =========================
-# ЗАПУСК
+# START BOT
 # =========================
 
 async def main():
