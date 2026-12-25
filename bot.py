@@ -3,17 +3,26 @@ import os
 import io
 import re
 import json
+import base64
 import asyncio
 import logging
 import threading
 
+import requests
+
 from aiogram import Bot, Dispatcher, F
-from aiogram.types import Message, BufferedInputFile
+from aiogram.types import (
+    Message,
+    BufferedInputFile,
+    ReplyKeyboardMarkup,
+    KeyboardButton
+)
 from aiogram.filters import CommandStart
 
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 from google import genai
 from google.genai import types
+
 
 # ---------------- НАСТРОЙКИ ----------------
 
@@ -21,6 +30,9 @@ logging.basicConfig(level=logging.INFO)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+PHOTO_WORKER_URL = os.getenv("PHOTO_WORKER_URL")
+PHOTO_API_KEY = os.getenv("PHOTO_API_KEY")
 
 if not BOT_TOKEN or not GEMINI_API_KEY:
     raise RuntimeError("Не найдены BOT_TOKEN или GEMINI_API_KEY")
@@ -32,10 +44,24 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 TEXT_MODEL = "gemini-3.5-flash-lite"
 
 user_photos = {}
+user_modes = {}
 remover = None
 remover_lock = threading.Lock()
 
-# Яркие цветовые схемы по категориям
+CARD_MODE = "card"
+EDIT_MODE = "edit"
+
+MAIN_MENU = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🛍 Создать карточку товара")],
+        [KeyboardButton(text="🖼 Создать и изменить фото")]
+    ],
+    resize_keyboard=True
+)
+
+
+# ---------------- ЦВЕТОВЫЕ СХЕМЫ ----------------
+
 PALETTES = {
     "electronics": {
         "a": (35, 95, 255),
@@ -84,6 +110,7 @@ def font(size, bold=False):
         if bold else
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
     )
+
     try:
         return ImageFont.truetype(path, size)
     except Exception:
@@ -135,7 +162,7 @@ def analyze_product(photo_bytes, user_prompt):
 
 {{
   "title": "Короткое точное название товара",
-  "subtitle": "Короткая рекламная фраза без выдуманных обещаний",
+  "subtitle": "Короткая рекламная фраза",
   "category": "electronics, beauty, bathroom, home, food или other",
   "characteristics": [
     "Подтверждённая характеристика",
@@ -150,24 +177,20 @@ def analyze_product(photo_bytes, user_prompt):
 
 ВАЖНЫЕ ПРАВИЛА:
 1. Определи именно тот товар, который изображён.
-2. Не путай товар с фоном и другими предметами.
-3. Не придумывай мощность, объём, размеры, материалы,
-   функции, комплектацию и технические характеристики.
-4. Если характеристика не видна и не указана пользователем,
-   не добавляй её.
-5. Не повторяй одно и то же разными словами.
-6. Пиши коротко, понятно и грамотно по-русски.
+2. Не путай товар с фоном.
+3. Не придумывай мощность, объём, размеры и характеристики.
+4. Не добавляй неподтверждённые свойства.
+5. Пиши коротко и грамотно по-русски.
+6. Не повторяй одно и то же.
 7. Не используй пустые рекламные фразы.
-8. Не добавляй неподтверждённые медицинские свойства.
-9. Если точная характеристика неизвестна, лучше пропусти её.
 
 Категории:
-- Электроника: electronics.
-- Косметика и парфюмерия: beauty.
-- Щётки, гигиена и бытовая химия: bathroom.
-- Дом и кухня: home.
-- Еда и напитки: food.
-- Остальное: other.
+Электроника: electronics.
+Косметика: beauty.
+Щётки и гигиена: bathroom.
+Дом и кухня: home.
+Еда: food.
+Остальное: other.
 """
 
     response = client.models.generate_content(
@@ -208,6 +231,7 @@ def analyze_product(photo_bytes, user_prompt):
     data["characteristics"] = [
         str(x)[:100] for x in data["characteristics"][:4]
     ]
+
     data["benefits"] = [
         str(x)[:100] for x in data["benefits"][:2]
     ]
@@ -253,7 +277,9 @@ def wrap_text(draw, text, selected_font, max_width):
     for word in words:
         test = (current + " " + word).strip()
 
-        if draw.textbbox((0, 0), test, font=selected_font)[2] <= max_width:
+        if draw.textbbox(
+            (0, 0), test, font=selected_font
+        )[2] <= max_width:
             current = test
         else:
             if current:
@@ -281,7 +307,11 @@ def draw_text_block(
             font=selected_font,
             fill=color
         )
-        box = draw.textbbox((x, y), line, font=selected_font)
+
+        box = draw.textbbox(
+            (x, y), line, font=selected_font
+        )
+
         y += box[3] - box[1] + 8
 
     return y
@@ -295,7 +325,6 @@ def create_card(product, data):
         PALETTES["other"]
     )
 
-    # Яркий индивидуальный фон
     canvas = make_gradient(
         W, H,
         palette["a"],
@@ -304,21 +333,21 @@ def create_card(product, data):
 
     draw = ImageDraw.Draw(canvas, "RGBA")
 
-    # Декоративные фигуры
     draw.ellipse(
         (750, -180, 1370, 440),
         fill=(*palette["accent"], 55)
     )
+
     draw.ellipse(
         (-260, 850, 420, 1530),
         fill=(255, 255, 255, 25)
     )
+
     draw.ellipse(
         (850, 1050, 1450, 1650),
         fill=(255, 255, 255, 20)
     )
 
-    # Верхний ярлык
     rounded(
         draw,
         (55, 55, 420, 125),
@@ -333,12 +362,9 @@ def create_card(product, data):
         fill=palette["a"]
     )
 
-    # Заголовок
-    title = data["title"][:55]
-
     draw_text_block(
         draw,
-        title,
+        data["title"][:55],
         60, 170,
         font(57, True),
         "white",
@@ -356,7 +382,6 @@ def create_card(product, data):
         2
     )
 
-    # Светлая область для товара
     rounded(
         draw,
         (420, 440, 1145, 1300),
@@ -364,8 +389,8 @@ def create_card(product, data):
         (255, 255, 255, 240)
     )
 
-    # Товар вырезан автоматически и не перерисовывается
     product = product.copy()
+
     product.thumbnail(
         (670, 790),
         Image.Resampling.LANCZOS
@@ -374,7 +399,6 @@ def create_card(product, data):
     x = 420 + (725 - product.width) // 2
     y = 475 + (790 - product.height) // 2
 
-    # Мягкая тень
     alpha = product.getchannel("A")
 
     shadow = Image.new(
@@ -412,7 +436,6 @@ def create_card(product, data):
 
     draw = ImageDraw.Draw(canvas, "RGBA")
 
-    # Блок характеристик
     rounded(
         draw,
         (55, 460, 390, 1050),
@@ -431,7 +454,7 @@ def create_card(product, data):
 
     if not characteristics:
         characteristics = [
-            "Технические характеристики не указаны на фото"
+            "Характеристики не указаны на фотографии"
         ]
 
     y = 565
@@ -465,7 +488,6 @@ def create_card(product, data):
         if y > 970:
             break
 
-    # Нижний блок преимуществ
     rounded(
         draw,
         (55, 1360, 1145, 1530),
@@ -483,9 +505,7 @@ def create_card(product, data):
     benefits = data["benefits"]
 
     if not benefits:
-        benefits = [
-            "Товар представлен на фотографии"
-        ]
+        benefits = ["Товар представлен на фотографии"]
 
     positions = [90, 620]
 
@@ -515,7 +535,6 @@ def create_card(product, data):
             2
         )
 
-    # Сохранение
     output = io.BytesIO()
 
     canvas.convert("RGB").save(
@@ -531,7 +550,6 @@ def create_card(product, data):
 # ---------------- СОЗДАНИЕ КАРТОЧКИ ----------------
 
 async def build_card(photo_bytes, prompt):
-    # Анализ товара и удаление фона запускаются параллельно
     data, product = await asyncio.gather(
         asyncio.to_thread(
             analyze_product,
@@ -553,25 +571,168 @@ async def build_card(photo_bytes, prompt):
     return result
 
 
-# ---------------- TELEGRAM ----------------
+# ---------------- ПОДГОТОВКА ФОТО ДЛЯ FLUX ----------------
+
+def prepare_edit_image(photo_bytes):
+    image = Image.open(
+        io.BytesIO(photo_bytes)
+    ).convert("RGB")
+
+    image.thumbnail(
+        (511, 511),
+        Image.Resampling.LANCZOS
+    )
+
+    output = io.BytesIO()
+
+    image.save(
+        output,
+        format="JPEG",
+        quality=88,
+        optimize=True
+    )
+
+    return output.getvalue()
+
+
+# ---------------- РЕДАКТИРОВАНИЕ ФОТО ----------------
+
+def edit_photo_with_flux(photo_bytes, prompt):
+    if not PHOTO_WORKER_URL or not PHOTO_API_KEY:
+        raise RuntimeError(
+            "Не настроены PHOTO_WORKER_URL или PHOTO_API_KEY в GitHub Secrets"
+        )
+
+    image_bytes = prepare_edit_image(photo_bytes)
+
+    image_base64 = base64.b64encode(
+        image_bytes
+    ).decode("ascii")
+
+    payload = {
+        "image_base64": image_base64,
+        "mime_type": "image/jpeg",
+        "prompt": (
+            "Edit the provided photograph according to these instructions: "
+            + prompt
+            + ". Preserve the main subject's identity, shape, proportions, "
+              "important details and original appearance. "
+              "Make the result realistic, professional and high quality."
+        )
+    }
+
+    response = requests.post(
+        PHOTO_WORKER_URL,
+        json=payload,
+        headers={
+            "Authorization": f"Bearer {PHOTO_API_KEY}"
+        },
+        timeout=180
+    )
+
+    if response.status_code != 200:
+        try:
+            error_data = response.json()
+            error_text = error_data.get(
+                "error",
+                str(error_data)
+            )
+        except Exception:
+            error_text = response.text[:1000]
+
+        raise RuntimeError(
+            f"Cloudflare ошибка {response.status_code}: {error_text}"
+        )
+
+    content_type = response.headers.get(
+        "Content-Type", ""
+    )
+
+    if not content_type.startswith("image/"):
+        raise RuntimeError(
+            "Worker не вернул изображение: "
+            + response.text[:500]
+        )
+
+    return response.content
+
+
+async def build_edited_photo(photo_bytes, prompt):
+    return await asyncio.to_thread(
+        edit_photo_with_flux,
+        photo_bytes,
+        prompt
+    )
+
+
+# ---------------- TELEGRAM: СТАРТ ----------------
 
 @dp.message(CommandStart())
 async def start(message: Message):
+    user_modes[message.from_user.id] = CARD_MODE
+
     await message.answer(
-        "Привет! Я создаю яркие рекламные карточки товаров.\n\n"
-        "1. Отправь фотографию товара.\n"
-        "2. Напиши, какой дизайн хочешь.\n\n"
-        "Я сам удалю фон, определю категорию "
-        "и создам инфографику."
+        "Привет! Я умею создавать карточки товаров "
+        "и редактировать фотографии.\n\n"
+        "Выбери нужный режим:",
+        reply_markup=MAIN_MENU
     )
 
+
+# ---------------- ВЫБОР РЕЖИМА ----------------
+
+@dp.message(F.text == "🛍 Создать карточку товара")
+async def select_card_mode(message: Message):
+    user_id = message.from_user.id
+
+    user_modes[user_id] = CARD_MODE
+    user_photos.pop(user_id, None)
+
+    await message.answer(
+        "🛍 Режим создания карточек включён.\n\n"
+        "Отправь фотографию товара, а затем напиши пожелания "
+        "к дизайну.\n\n"
+        "Я удалю фон, проанализирую товар "
+        "и создам яркую инфографику.",
+        reply_markup=MAIN_MENU
+    )
+
+
+@dp.message(F.text == "🖼 Создать и изменить фото")
+async def select_edit_mode(message: Message):
+    user_id = message.from_user.id
+
+    user_modes[user_id] = EDIT_MODE
+    user_photos.pop(user_id, None)
+
+    await message.answer(
+        "🖼 Режим редактирования фото включён.\n\n"
+        "Отправь фотографию и напиши, что нужно изменить.\n\n"
+        "Например:\n"
+        "• Убери задний фон.\n"
+        "• Поставь товар в красивый магазин.\n"
+        "• Сделай реалистичный фон природы.\n"
+        "• Добавь красивые предметы вокруг товара.\n"
+        "• Замени фон на роскошную студию.",
+        reply_markup=MAIN_MENU
+    )
+
+
+# ---------------- ПРИЁМ ФОТО ----------------
 
 @dp.message(F.photo)
 async def receive_photo(message: Message):
     try:
+        user_id = message.from_user.id
+
+        if user_id not in user_modes:
+            user_modes[user_id] = CARD_MODE
+
         photo = message.photo[-1]
 
-        file = await bot.get_file(photo.file_id)
+        file = await bot.get_file(
+            photo.file_id
+        )
 
         buffer = io.BytesIO()
 
@@ -580,32 +741,45 @@ async def receive_photo(message: Message):
             destination=buffer
         )
 
-        user_id = message.from_user.id
-        user_photos[user_id] = buffer.getvalue()
+        photo_bytes = buffer.getvalue()
+
+        user_photos[user_id] = photo_bytes
 
         if message.caption:
-            await message.answer(
-                "Фото получил! Начинаю создавать карточку..."
-            )
+            if user_modes[user_id] == EDIT_MODE:
+                await process_edit(
+                    message,
+                    message.caption
+                )
+            else:
+                await process_card(
+                    message,
+                    message.caption
+                )
 
-            await process_card(
-                message,
-                message.caption
-            )
         else:
-            await message.answer(
-                "Фото получил! Теперь напиши пожелания "
-                "к дизайну карточки.\n\n"
-                "Например: «Яркая инфографика, "
-                "крупный товар, красивые характеристики»."
-            )
+            if user_modes[user_id] == EDIT_MODE:
+                await message.answer(
+                    "Фото получил!\n\n"
+                    "Теперь напиши, что именно изменить. "
+                    "Например: «Убери фон и помести товар "
+                    "в красивый современный магазин»."
+                )
+            else:
+                await message.answer(
+                    "Фото получил!\n\n"
+                    "Теперь напиши пожелания к дизайну карточки."
+                )
 
     except Exception:
         logging.exception("Ошибка получения фото")
+
         await message.answer(
-            "Не удалось получить фотографию."
+            "Не удалось получить фотографию. Попробуй ещё раз."
         )
 
+
+# ---------------- ОБРАБОТКА КАРТОЧКИ ----------------
 
 async def process_card(message: Message, prompt: str):
     user_id = message.from_user.id
@@ -617,8 +791,9 @@ async def process_card(message: Message, prompt: str):
         return
 
     status = await message.answer(
-        "Анализирую товар, автоматически удаляю фон "
-        "и создаю инфографику. Это может занять несколько минут..."
+        "🔍 Анализирую товар, удаляю фон "
+        "и создаю инфографику...\n\n"
+        "Это может занять несколько минут."
     )
 
     try:
@@ -646,20 +821,83 @@ async def process_card(message: Message, prompt: str):
         )
 
 
-@dp.message(F.text)
-async def receive_text(message: Message):
+# ---------------- ОБРАБОТКА ФОТО ----------------
+
+async def process_edit(message: Message, prompt: str):
     user_id = message.from_user.id
 
     if user_id not in user_photos:
         await message.answer(
-            "Сначала отправь фотографию товара."
+            "Сначала отправь фотографию."
         )
         return
 
-    await process_card(
-        message,
-        message.text.strip()
+    if not PHOTO_WORKER_URL or not PHOTO_API_KEY:
+        await message.answer(
+            "Редактор пока не настроен. "
+            "Проверь PHOTO_WORKER_URL и PHOTO_API_KEY "
+            "в GitHub Secrets."
+        )
+        return
+
+    status = await message.answer(
+        "🎨 Начинаю редактировать фотографию...\n\n"
+        "FLUX.2 Klein 4B обрабатывает изображение. "
+        "Пожалуйста, подожди."
     )
+
+    try:
+        result = await build_edited_photo(
+            user_photos[user_id],
+            prompt
+        )
+
+        await message.answer_photo(
+            BufferedInputFile(
+                result,
+                filename="edited_photo.png"
+            ),
+            caption="Готово! Фотография обработана."
+        )
+
+        await status.delete()
+
+    except Exception as error:
+        logging.exception("Ошибка редактирования фото")
+
+        await status.edit_text(
+            "Не получилось изменить фотографию.\n\n"
+            f"Ошибка: {str(error)[:900]}"
+        )
+
+
+# ---------------- ТЕКСТОВЫЕ СООБЩЕНИЯ ----------------
+
+@dp.message(F.text)
+async def receive_text(message: Message):
+    user_id = message.from_user.id
+    text = message.text.strip()
+
+    if user_id not in user_modes:
+        user_modes[user_id] = CARD_MODE
+
+    if user_id not in user_photos:
+        await message.answer(
+            "Сначала выбери режим и отправь фотографию.",
+            reply_markup=MAIN_MENU
+        )
+        return
+
+    if user_modes[user_id] == EDIT_MODE:
+        await process_edit(
+            message,
+            text
+        )
+    else:
+        await process_card(
+            message,
+            text
+        )
 
 
 # ---------------- ЗАПУСК ----------------
