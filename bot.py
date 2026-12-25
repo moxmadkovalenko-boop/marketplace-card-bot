@@ -15,7 +15,8 @@ from aiogram.types import (
     Message,
     BufferedInputFile,
     ReplyKeyboardMarkup,
-    KeyboardButton
+    KeyboardButton,
+    InputMediaPhoto
 )
 from aiogram.filters import CommandStart
 
@@ -45,11 +46,17 @@ TEXT_MODEL = "gemini-3.5-flash-lite"
 
 user_photos = {}
 user_modes = {}
+user_styles = {}
+user_products = {}
+
 remover = None
 remover_lock = threading.Lock()
 
 CARD_MODE = "card"
 EDIT_MODE = "edit"
+
+
+# ---------------- МЕНЮ ----------------
 
 MAIN_MENU = ReplyKeyboardMarkup(
     keyboard=[
@@ -58,6 +65,38 @@ MAIN_MENU = ReplyKeyboardMarkup(
     ],
     resize_keyboard=True
 )
+
+STYLE_MENU = ReplyKeyboardMarkup(
+    keyboard=[
+        [
+            KeyboardButton(text="💎 Премиум"),
+            KeyboardButton(text="✨ Минимализм")
+        ],
+        [
+            KeyboardButton(text="🌈 Яркая инфографика"),
+            KeyboardButton(text="📸 Реализм")
+        ],
+        [KeyboardButton(text="🛒 Маркетплейс")],
+        [KeyboardButton(text="⬅️ Главное меню")]
+    ],
+    resize_keyboard=True
+)
+
+STYLES = {
+    "💎 Премиум": "premium",
+    "✨ Минимализм": "minimal",
+    "🌈 Яркая инфографика": "bright",
+    "📸 Реализм": "realistic",
+    "🛒 Маркетплейс": "marketplace"
+}
+
+STYLE_NAMES = {
+    "premium": "Премиум",
+    "minimal": "Минимализм",
+    "bright": "Яркая инфографика",
+    "realistic": "Реализм",
+    "marketplace": "Маркетплейс"
+}
 
 
 # ---------------- ЦВЕТОВЫЕ СХЕМЫ ----------------
@@ -151,46 +190,50 @@ def remove_background(photo_bytes):
 
 def analyze_product(photo_bytes, user_prompt):
     prompt = f"""
-Ты профессиональный специалист по карточкам товаров маркетплейсов.
+Ты профессиональный эксперт по созданию продающих карточек
+товаров для Wildberries, Ozon и других маркетплейсов.
 
-Внимательно изучи фотографию товара.
+Внимательно изучи изображение.
 
 Пожелания пользователя:
 {user_prompt}
 
-Верни ТОЛЬКО JSON такого формата:
+Верни только JSON:
 
 {{
-  "title": "Короткое точное название товара",
-  "subtitle": "Короткая рекламная фраза",
+  "title": "Название товара",
+  "subtitle": "Короткий рекламный заголовок",
   "category": "electronics, beauty, bathroom, home, food или other",
   "characteristics": [
-    "Подтверждённая характеристика",
-    "Подтверждённая характеристика",
-    "Подтверждённая характеристика"
+    "Характеристика",
+    "Характеристика",
+    "Характеристика",
+    "Характеристика"
   ],
   "benefits": [
-    "Понятное преимущество",
-    "Понятное преимущество"
+    "Преимущество",
+    "Преимущество"
   ]
 }}
 
-ВАЖНЫЕ ПРАВИЛА:
-1. Определи именно тот товар, который изображён.
-2. Не путай товар с фоном.
-3. Не придумывай мощность, объём, размеры и характеристики.
-4. Не добавляй неподтверждённые свойства.
-5. Пиши коротко и грамотно по-русски.
-6. Не повторяй одно и то же.
-7. Не используй пустые рекламные фразы.
+Правила:
+- Определи именно изображённый товар.
+- Не путай товар с фоном и окружающими предметами.
+- Не выдумывай мощность, объём, размеры, материалы и другие параметры.
+- Если характеристика не видна и не указана пользователем, не добавляй её.
+- Пиши грамотно и коротко на русском языке.
+- Избегай повторов.
+- Преимущества должны быть понятными покупателю.
+- Не используй пустые рекламные фразы.
+- Категорию выбирай по самому товару.
 
 Категории:
-Электроника: electronics.
-Косметика: beauty.
-Щётки и гигиена: bathroom.
-Дом и кухня: home.
-Еда: food.
-Остальное: other.
+Электроника — electronics.
+Косметика — beauty.
+Щётки и гигиена — bathroom.
+Дом и кухня — home.
+Еда — food.
+Остальное — other.
 """
 
     response = client.models.generate_content(
@@ -201,7 +244,10 @@ def analyze_product(photo_bytes, user_prompt):
                 data=photo_bytes,
                 mime_type="image/jpeg"
             )
-        ]
+        ],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json"
+        )
     )
 
     raw = (response.text or "").strip()
@@ -239,7 +285,7 @@ def analyze_product(photo_bytes, user_prompt):
     return data
 
 
-# ---------------- ФОН И ДИЗАЙН ----------------
+# ---------------- ФОН ----------------
 
 def make_gradient(width, height, color_a, color_b):
     image = Image.new("RGB", (width, height))
@@ -317,99 +363,218 @@ def draw_text_block(
     return y
 
 
-def create_card(product, data):
+def category_decoration(draw, category, palette):
+    accent = (*palette["accent"], 45)
+
+    if category == "electronics":
+        for x in range(100, 1100, 150):
+            draw.line(
+                (x, 0, x + 250, 400),
+                fill=accent,
+                width=5
+            )
+
+    elif category == "beauty":
+        for x, y, r in [
+            (950, 200, 180),
+            (150, 1250, 150),
+            (1050, 1200, 100)
+        ]:
+            draw.ellipse(
+                (x-r, y-r, x+r, y+r),
+                fill=accent
+            )
+
+    elif category == "bathroom":
+        for y in range(150, 1400, 180):
+            draw.arc(
+                (750, y, 1200, y + 250),
+                0, 180,
+                fill=accent,
+                width=8
+            )
+
+    elif category == "home":
+        draw.ellipse(
+            (850, -200, 1400, 350),
+            fill=accent
+        )
+        draw.ellipse(
+            (-250, 1100, 350, 1700),
+            fill=accent
+        )
+
+    elif category == "food":
+        for x, y in [(950, 250), (200, 1250), (1050, 1300)]:
+            draw.ellipse(
+                (x-70, y-70, x+70, y+70),
+                fill=accent
+            )
+
+    else:
+        draw.ellipse(
+            (750, -180, 1370, 440),
+            fill=accent
+        )
+
+
+# ---------------- СОЗДАНИЕ КАРТОЧКИ ----------------
+
+def create_card(product, data, style="bright", variant=0, settings=None):
     W, H = 1200, 1600
+
+    settings = settings or {}
 
     palette = PALETTES.get(
         data.get("category", "other"),
         PALETTES["other"]
     )
 
+    if style == "minimal":
+        color_a = (245, 246, 250)
+        color_b = (225, 230, 240)
+        title_color = (25, 30, 45)
+        text_color = (45, 50, 65)
+        panel_color = (255, 255, 255, 245)
+
+    elif style == "premium":
+        color_a = (25, 25, 35)
+        color_b = (65, 48, 75)
+        title_color = (255, 255, 255)
+        text_color = (45, 40, 50)
+        panel_color = (255, 255, 255, 245)
+
+    elif style == "realistic":
+        color_a = palette["light"]
+        color_b = (210, 220, 225)
+        title_color = (35, 40, 50)
+        text_color = (45, 50, 60)
+        panel_color = (255, 255, 255, 230)
+
+    elif style == "marketplace":
+        color_a = (250, 250, 255)
+        color_b = (225, 230, 245)
+        title_color = (25, 35, 60)
+        text_color = (45, 50, 65)
+        panel_color = (255, 255, 255, 250)
+
+    else:
+        color_a = palette["a"]
+        color_b = palette["b"]
+        title_color = (255, 255, 255)
+        text_color = (40, 45, 65)
+        panel_color = (255, 255, 255, 245)
+
     canvas = make_gradient(
         W, H,
-        palette["a"],
-        palette["b"]
+        color_a,
+        color_b
     )
 
     draw = ImageDraw.Draw(canvas, "RGBA")
 
-    draw.ellipse(
-        (750, -180, 1370, 440),
-        fill=(*palette["accent"], 55)
-    )
-
-    draw.ellipse(
-        (-260, 850, 420, 1530),
-        fill=(255, 255, 255, 25)
-    )
-
-    draw.ellipse(
-        (850, 1050, 1450, 1650),
-        fill=(255, 255, 255, 20)
-    )
-
-    rounded(
+    category_decoration(
         draw,
-        (55, 55, 420, 125),
-        28,
-        (255, 255, 255, 235)
+        data.get("category", "other"),
+        palette
     )
 
-    draw.text(
-        (82, 72),
-        "ТОВАР ДНЯ",
-        font=font(30, True),
-        fill=palette["a"]
-    )
+    if style == "premium":
+        draw.rectangle(
+            (30, 30, 1170, 1570),
+            outline=(*palette["accent"], 170),
+            width=5
+        )
+
+    title = data["title"][:55]
+    subtitle = data["subtitle"][:100]
+
+    # Разные композиции карточек
+    if variant == 0:
+        title_y = 150
+        product_box = (420, 440, 1145, 1300)
+        info_box = (55, 460, 390, 1050)
+
+    elif variant == 1:
+        title_y = 100
+        product_box = (250, 390, 1150, 1250)
+        info_box = (70, 1080, 1130, 1330)
+
+    elif variant == 2:
+        title_y = 180
+        product_box = (80, 440, 760, 1250)
+        info_box = (800, 450, 1135, 1100)
+
+    elif variant == 3:
+        title_y = 100
+        product_box = (300, 360, 1130, 1130)
+        info_box = (65, 400, 280, 1100)
+
+    else:
+        title_y = 160
+        product_box = (250, 420, 950, 1250)
+        info_box = (970, 440, 1140, 1150)
 
     draw_text_block(
         draw,
-        data["title"][:55],
-        60, 170,
-        font(57, True),
-        "white",
-        1080,
+        title,
+        65,
+        title_y,
+        font(55, True),
+        title_color,
+        1070,
         2
     )
 
     draw_text_block(
         draw,
-        data["subtitle"],
-        65, 315,
-        font(27),
-        (255, 255, 255, 240),
+        subtitle,
+        70,
+        title_y + 140,
+        font(26),
+        title_color,
         1050,
         2
     )
 
     rounded(
         draw,
-        (420, 440, 1145, 1300),
-        48,
-        (255, 255, 255, 240)
+        product_box,
+        42,
+        panel_color
     )
 
-    product = product.copy()
+    product_copy = product.copy()
 
-    product.thumbnail(
-        (670, 790),
+    scale = settings.get("product_scale", 1.0)
+
+    max_w = int((product_box[2] - product_box[0] - 50) * scale)
+    max_h = int((product_box[3] - product_box[1] - 50) * scale)
+
+    product_copy.thumbnail(
+        (max_w, max_h),
         Image.Resampling.LANCZOS
     )
 
-    x = 420 + (725 - product.width) // 2
-    y = 475 + (790 - product.height) // 2
+    x = product_box[0] + (
+        product_box[2] - product_box[0] - product_copy.width
+    ) // 2
 
-    alpha = product.getchannel("A")
+    y = product_box[1] + (
+        product_box[3] - product_box[1] - product_copy.height
+    ) // 2
+
+    alpha = product_copy.getchannel("A")
 
     shadow = Image.new(
         "RGBA",
-        product.size,
+        product_copy.size,
         (0, 0, 0, 0)
     )
 
     shadow.putalpha(
         alpha.filter(
-            ImageFilter.GaussianBlur(22)
+            ImageFilter.GaussianBlur(18)
         )
     )
 
@@ -421,7 +586,7 @@ def create_card(product, data):
 
     shadow_layer.alpha_composite(
         shadow,
-        (x + 12, y + 20)
+        (x + 10, y + 18)
     )
 
     canvas = Image.alpha_composite(
@@ -430,79 +595,87 @@ def create_card(product, data):
     )
 
     canvas.alpha_composite(
-        product,
+        product_copy,
         (x, y)
     )
 
     draw = ImageDraw.Draw(canvas, "RGBA")
 
+    # Особенности
     rounded(
         draw,
-        (55, 460, 390, 1050),
-        35,
-        (255, 255, 255, 245)
+        info_box,
+        30,
+        panel_color
     )
 
-    draw.text(
-        (82, 495),
+    info_x = info_box[0] + 25
+    info_y = info_box[1] + 25
+    info_width = info_box[2] - info_box[0] - 45
+
+    draw_text_block(
+        draw,
         "ОСОБЕННОСТИ",
-        font=font(25, True),
-        fill=palette["a"]
+        info_x,
+        info_y,
+        font(22, True),
+        palette["a"],
+        info_width,
+        1
     )
 
-    characteristics = data["characteristics"]
+    characteristics = data.get("characteristics", [])
 
     if not characteristics:
         characteristics = [
             "Характеристики не указаны на фотографии"
         ]
 
-    y = 565
+    y = info_y + 60
 
     for item in characteristics[:4]:
-        rounded(
-            draw,
-            (78, y + 2, 112, y + 36),
-            12,
-            palette["a"]
+        draw.ellipse(
+            (info_x, y + 4, info_x + 25, y + 29),
+            fill=palette["a"]
         )
 
         draw.text(
-            (86, y + 4),
+            (info_x + 6, y + 3),
             "✓",
-            font=font(21, True),
+            font=font(17, True),
             fill="white"
         )
 
         y = draw_text_block(
             draw,
             item,
-            130,
+            info_x + 38,
             y,
-            font(20, True),
-            (35, 40, 60),
-            225,
+            font(17, True),
+            text_color,
+            max(100, info_width - 45),
             3
-        ) + 28
+        ) + 22
 
-        if y > 970:
+        if y > info_box[3] - 70:
             break
 
+    # Преимущества
     rounded(
         draw,
         (55, 1360, 1145, 1530),
-        35,
-        (255, 255, 255, 245)
+        30,
+        panel_color
     )
 
     draw.text(
-        (85, 1385),
-        "ПОЧЕМУ ВЫБИРАЮТ ЭТОТ ТОВАР",
-        font=font(27, True),
+        (85, 1380),
+        "ПРЕИМУЩЕСТВА",
+        font=font(25, True),
         fill=palette["a"]
     )
 
-    benefits = data["benefits"]
+    benefits = data.get("benefits", [])
 
     if not benefits:
         benefits = ["Товар представлен на фотографии"]
@@ -529,8 +702,8 @@ def create_card(product, data):
             item,
             bx + 52,
             1450,
-            font(19, True),
-            (40, 45, 65),
+            font(18, True),
+            text_color,
             420,
             2
         )
@@ -547,9 +720,9 @@ def create_card(product, data):
     return output.getvalue()
 
 
-# ---------------- СОЗДАНИЕ КАРТОЧКИ ----------------
+# ---------------- ГАЛЕРЕЯ ИЗ 5 КАРТОЧЕК ----------------
 
-async def build_card(photo_bytes, prompt):
+async def build_cards(photo_bytes, prompt, style, settings=None):
     data, product = await asyncio.gather(
         asyncio.to_thread(
             analyze_product,
@@ -562,13 +735,21 @@ async def build_card(photo_bytes, prompt):
         )
     )
 
-    result = await asyncio.to_thread(
-        create_card,
-        product,
-        data
-    )
+    settings = settings or {}
 
-    return result
+    cards = await asyncio.gather(*[
+        asyncio.to_thread(
+            create_card,
+            product,
+            data,
+            style,
+            variant,
+            settings
+        )
+        for variant in range(5)
+    ])
+
+    return cards, data, product
 
 
 # ---------------- ПОДГОТОВКА ФОТО ДЛЯ FLUX ----------------
@@ -665,7 +846,124 @@ async def build_edited_photo(photo_bytes, prompt):
     )
 
 
-# ---------------- TELEGRAM: СТАРТ ----------------
+# ---------------- РЕДАКТИРОВАНИЕ ГОТОВОЙ КАРТОЧКИ ----------------
+
+def apply_card_edit(data, command, settings):
+    command_lower = command.lower()
+
+    # Изменение заголовка
+    match = re.search(
+        r"(?:название|заголовок)\s*[:=]\s*(.+)",
+        command,
+        re.IGNORECASE
+    )
+
+    if match:
+        data["title"] = match.group(1).strip()[:70]
+
+    # Изменение подзаголовка
+    match = re.search(
+        r"(?:подзаголовок|слоган)\s*[:=]\s*(.+)",
+        command,
+        re.IGNORECASE
+    )
+
+    if match:
+        data["subtitle"] = match.group(1).strip()[:120]
+
+    # Увеличение и уменьшение товара
+    if any(x in command_lower for x in [
+        "увеличь товар", "товар больше", "увеличить товар"
+    ]):
+        settings["product_scale"] = min(
+            1.25,
+            settings.get("product_scale", 1.0) + 0.12
+        )
+
+    if any(x in command_lower for x in [
+        "уменьши товар", "товар меньше", "уменьшить товар"
+    ]):
+        settings["product_scale"] = max(
+            0.65,
+            settings.get("product_scale", 1.0) - 0.12
+        )
+
+    # Изменение стиля
+    style_words = {
+        "премиум": "premium",
+        "минимализм": "minimal",
+        "минималистичный": "minimal",
+        "яркую инфографику": "bright",
+        "яркий стиль": "bright",
+        "реалистичный стиль": "realistic",
+        "маркетплейс": "marketplace"
+    }
+
+    new_style = None
+
+    for word, style in style_words.items():
+        if word in command_lower:
+            new_style = style
+            break
+
+    # Удаление преимуществ
+    if "убери преимущества" in command_lower:
+        data["benefits"] = []
+
+    # Удаление характеристик
+    if "убери характеристики" in command_lower:
+        data["characteristics"] = []
+
+    # Добавление преимущества
+    match = re.search(
+        r"добавь преимущество\s*[:=]\s*(.+)",
+        command,
+        re.IGNORECASE
+    )
+
+    if match:
+        data.setdefault("benefits", []).append(
+            match.group(1).strip()[:100]
+        )
+        data["benefits"] = data["benefits"][-2:]
+
+    # Добавление характеристики
+    match = re.search(
+        r"добавь характеристику\s*[:=]\s*(.+)",
+        command,
+        re.IGNORECASE
+    )
+
+    if match:
+        data.setdefault("characteristics", []).append(
+            match.group(1).strip()[:100]
+        )
+        data["characteristics"] = data["characteristics"][-4:]
+
+    return data, settings, new_style
+
+
+async def rebuild_saved_cards(user_id):
+    saved = user_products[user_id]
+
+    cards = await asyncio.gather(*[
+        asyncio.to_thread(
+            create_card,
+            saved["product"],
+            saved["data"],
+            saved["style"],
+            variant,
+            saved["settings"]
+        )
+        for variant in range(5)
+    ])
+
+    saved["cards"] = cards
+
+    return cards
+
+
+# ---------------- СТАРТ ----------------
 
 @dp.message(CommandStart())
 async def start(message: Message):
@@ -690,11 +988,8 @@ async def select_card_mode(message: Message):
 
     await message.answer(
         "🛍 Режим создания карточек включён.\n\n"
-        "Отправь фотографию товара, а затем напиши пожелания "
-        "к дизайну.\n\n"
-        "Я удалю фон, проанализирую товар "
-        "и создам яркую инфографику.",
-        reply_markup=MAIN_MENU
+        "Сначала выбери стиль оформления:",
+        reply_markup=STYLE_MENU
     )
 
 
@@ -714,6 +1009,31 @@ async def select_edit_mode(message: Message):
         "• Сделай реалистичный фон природы.\n"
         "• Добавь красивые предметы вокруг товара.\n"
         "• Замени фон на роскошную студию.",
+        reply_markup=MAIN_MENU
+    )
+
+
+# ---------------- ВЫБОР СТИЛЯ ----------------
+
+@dp.message(F.text.in_(list(STYLES.keys())))
+async def select_style(message: Message):
+    user_id = message.from_user.id
+
+    user_styles[user_id] = STYLES[message.text]
+    user_modes[user_id] = CARD_MODE
+
+    await message.answer(
+        f"Выбран стиль: {STYLE_NAMES[user_styles[user_id]]}.\n\n"
+        "Теперь отправь фотографию товара. "
+        "Можешь добавить пожелания к дизайну в подписи.",
+        reply_markup=MAIN_MENU
+    )
+
+
+@dp.message(F.text == "⬅️ Главное меню")
+async def back_to_menu(message: Message):
+    await message.answer(
+        "Главное меню:",
         reply_markup=MAIN_MENU
     )
 
@@ -761,15 +1081,19 @@ async def receive_photo(message: Message):
             if user_modes[user_id] == EDIT_MODE:
                 await message.answer(
                     "Фото получил!\n\n"
-                    "Теперь напиши, что именно изменить. "
-                    "Например: «Убери фон и помести товар "
-                    "в красивый современный магазин»."
+                    "Теперь напиши, что именно изменить."
                 )
             else:
-                await message.answer(
-                    "Фото получил!\n\n"
-                    "Теперь напиши пожелания к дизайну карточки."
-                )
+                if user_id not in user_styles:
+                    await message.answer(
+                        "Фото получил! Теперь выбери стиль оформления.",
+                        reply_markup=STYLE_MENU
+                    )
+                else:
+                    await message.answer(
+                        "Фото получил! Напиши пожелания к дизайну "
+                        "или напиши «создай»."
+                    )
 
     except Exception:
         logging.exception("Ошибка получения фото")
@@ -779,7 +1103,7 @@ async def receive_photo(message: Message):
         )
 
 
-# ---------------- ОБРАБОТКА КАРТОЧКИ ----------------
+# ---------------- СОЗДАНИЕ ГАЛЕРЕИ ----------------
 
 async def process_card(message: Message, prompt: str):
     user_id = message.from_user.id
@@ -790,33 +1114,73 @@ async def process_card(message: Message, prompt: str):
         )
         return
 
+    style = user_styles.get(
+        user_id,
+        "bright"
+    )
+
     status = await message.answer(
-        "🔍 Анализирую товар, удаляю фон "
-        "и создаю инфографику...\n\n"
+        "🔍 Анализирую товар и удаляю фон...\n\n"
+        "🎨 Подбираю оформление и создаю 5 разных карточек.\n"
         "Это может занять несколько минут."
     )
 
     try:
-        result = await build_card(
+        cards, data, product = await build_cards(
             user_photos[user_id],
-            prompt
+            prompt,
+            style
         )
 
-        await message.answer_photo(
-            BufferedInputFile(
-                result,
-                filename="marketplace_card.jpg"
-            ),
-            caption="Готово! Твоя карточка создана."
+        user_products[user_id] = {
+            "data": data,
+            "product": product,
+            "style": style,
+            "settings": {
+                "product_scale": 1.0
+            },
+            "cards": cards,
+            "original": user_photos[user_id]
+        }
+
+        media = []
+
+        for index, card in enumerate(cards):
+            media.append(
+                InputMediaPhoto(
+                    media=BufferedInputFile(
+                        card,
+                        filename=f"marketplace_card_{index + 1}.jpg"
+                    ),
+                    caption=(
+                        f"Вариант {index + 1} из 5"
+                        if index == 0 else None
+                    )
+                )
+            )
+
+        await message.answer_media_group(media)
+
+        await message.answer(
+            "✅ Готово! Созданы 5 разных вариантов карточки.\n\n"
+            "Теперь можешь написать, что изменить.\n\n"
+            "Примеры:\n"
+            "• Увеличь товар.\n"
+            "• Сделай минимализм.\n"
+            "• Измени заголовок: Новый заголовок.\n"
+            "• Добавь преимущество: Удобно использовать.\n"
+            "• Убери преимущества.\n"
+            "• Добавь характеристику: Компактный дизайн.",
+            reply_markup=MAIN_MENU
         )
 
         await status.delete()
 
     except Exception as error:
-        logging.exception("Ошибка создания карточки")
+        logging.exception("Ошибка создания карточек")
 
         await status.edit_text(
-            "Не получилось создать карточку.\n\n"
+            "Не получилось создать карточки.\n\n"
             f"Ошибка: {str(error)[:700]}"
         )
 
@@ -852,6 +1216,8 @@ async def process_edit(message: Message, prompt: str):
             prompt
         )
 
+        user_photos[user_id] = result
+
         await message.answer_photo(
             BufferedInputFile(
                 result,
@@ -881,6 +1247,76 @@ async def receive_text(message: Message):
     if user_id not in user_modes:
         user_modes[user_id] = CARD_MODE
 
+    if text in [
+        "🛍 Создать карточку товара",
+        "🖼 Создать и изменить фото",
+        "⬅️ Главное меню"
+    ]:
+        return
+
+    if user_modes[user_id] == EDIT_MODE:
+        if user_id not in user_photos:
+            await message.answer(
+                "Сначала отправь фотографию."
+            )
+            return
+
+        await process_edit(message, text)
+        return
+
+    # Если карточка уже создана — редактируем её,
+    # а не начинаем обработку оригинала заново.
+    if user_id in user_products:
+        saved = user_products[user_id]
+
+        data, settings, new_style = apply_card_edit(
+            saved["data"],
+            text,
+            saved["settings"]
+        )
+
+        saved["data"] = data
+
+        if new_style:
+            saved["style"] = new_style
+
+        status = await message.answer(
+            "✏️ Изменяю готовые карточки..."
+        )
+
+        try:
+            cards = await rebuild_saved_cards(user_id)
+
+            media = []
+
+            for index, card in enumerate(cards):
+                media.append(
+                    InputMediaPhoto(
+                        media=BufferedInputFile(
+                            card,
+                            filename=f"edited_card_{index + 1}.jpg"
+                        ),
+                        caption=(
+                            f"Обновлённый вариант {index + 1} из 5"
+                            if index == 0 else None
+                        )
+                    )
+                )
+
+            await message.answer_media_group(media)
+
+            await status.delete()
+
+        except Exception as error:
+            logging.exception("Ошибка повторного создания карточек")
+
+            await status.edit_text(
+                "Не удалось обновить карточки.\n\n"
+                f"Ошибка: {str(error)[:700]}"
+            )
+
+        return
+
     if user_id not in user_photos:
         await message.answer(
             "Сначала выбери режим и отправь фотографию.",
@@ -888,10 +1324,10 @@ async def receive_text(message: Message):
         )
         return
 
-    if user_modes[user_id] == EDIT_MODE:
-        await process_edit(
+    if text.lower() in ["создай", "создать", "готово"]:
+        await process_card(
             message,
-            text
+            "Создай красивую профессиональную карточку товара."
         )
     else:
         await process_card(
