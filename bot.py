@@ -8,6 +8,8 @@ import asyncio
 import logging
 import threading
 import random
+import sqlite3
+from datetime import date
 
 import requests
 
@@ -20,6 +22,7 @@ from aiogram.types import (
     InputMediaPhoto
 )
 from aiogram.filters import CommandStart
+from aiogram import BaseMiddleware
 
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 from google import genai
@@ -35,6 +38,9 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 PHOTO_WORKER_URL = os.getenv("PHOTO_WORKER_URL")
 PHOTO_API_KEY = os.getenv("PHOTO_API_KEY")
+
+ADMIN_ID = 6018431912
+DB_NAME = "stats.db"
 
 if not BOT_TOKEN or not GEMINI_API_KEY:
     raise RuntimeError("Не найдены BOT_TOKEN или GEMINI_API_KEY")
@@ -56,6 +62,98 @@ remover_lock = threading.Lock()
 
 CARD_MODE = "card"
 EDIT_MODE = "edit"
+
+
+# ---------------- БАЗА СТАТИСТИКИ ----------------
+
+def init_stats():
+    with sqlite3.connect(DB_NAME) as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                first_seen TEXT NOT NULL
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS counters (
+                name TEXT PRIMARY KEY,
+                value INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+
+        connection.commit()
+
+
+def register_user(user_id):
+    today = date.today().isoformat()
+
+    with sqlite3.connect(DB_NAME) as connection:
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO users (user_id, first_seen)
+            VALUES (?, ?)
+            """,
+            (user_id, today)
+        )
+
+        connection.commit()
+
+
+def add_stat(name):
+    with sqlite3.connect(DB_NAME) as connection:
+        connection.execute(
+            """
+            INSERT INTO counters (name, value)
+            VALUES (?, 1)
+            ON CONFLICT(name)
+            DO UPDATE SET value = value + 1
+            """,
+            (name,)
+        )
+
+        connection.commit()
+
+
+def get_stats():
+    today = date.today().isoformat()
+
+    with sqlite3.connect(DB_NAME) as connection:
+        total_users = connection.execute(
+            "SELECT COUNT(*) FROM users"
+        ).fetchone()[0]
+
+        today_users = connection.execute(
+            "SELECT COUNT(*) FROM users WHERE first_seen = ?",
+            (today,)
+        ).fetchone()[0]
+
+        cards = connection.execute(
+            "SELECT value FROM counters WHERE name = 'cards'"
+        ).fetchone()
+
+        edits = connection.execute(
+            "SELECT value FROM counters WHERE name = 'edits'"
+        ).fetchone()
+
+    return {
+        "users": total_users,
+        "today": today_users,
+        "cards": cards[0] if cards else 0,
+        "edits": edits[0] if edits else 0
+    }
+
+
+class UserStatsMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        if event.from_user:
+            register_user(event.from_user.id)
+
+        return await handler(event, data)
+
+
+init_stats()
+dp.message.outer_middleware(UserStatsMiddleware())
 
 
 # ---------------- МЕНЮ ----------------
@@ -477,7 +575,6 @@ def create_card(product, data, style="bright", variant=0, settings=None):
 
     layout = get_layout(variant)
 
-    # У каждого варианта собственная композиция и фон
     if variant == 0:
         color_a = palette["a"]
         color_b = palette["b"]
@@ -519,7 +616,6 @@ def create_card(product, data, style="bright", variant=0, settings=None):
 
     category_decoration(draw, data.get("category", "other"), palette)
 
-    # Дополнительное оформление для разных вариантов
     if variant == 0:
         draw.ellipse(
             (750, -250, 1450, 450),
@@ -560,7 +656,6 @@ def create_card(product, data, style="bright", variant=0, settings=None):
             width=5
         )
 
-    # Цвета текста
     if style in ("bright", "premium") or variant == 2 or variant == 4:
         title_color = (255, 255, 255)
     else:
@@ -568,9 +663,7 @@ def create_card(product, data, style="bright", variant=0, settings=None):
 
     text_color = (45, 50, 65)
 
-    # Заголовок
     title_x, title_y = layout["title"]
-
     title_size = 55 if variant != 4 else 48
 
     draw_text_block(
@@ -595,9 +688,7 @@ def create_card(product, data, style="bright", variant=0, settings=None):
         2
     )
 
-    # Панель товара
     product_box = layout["product"]
-
     panel_color = (255, 255, 255, 235)
 
     rounded(
@@ -607,7 +698,6 @@ def create_card(product, data, style="bright", variant=0, settings=None):
         panel_color
     )
 
-    # Дополнительная цветная подложка
     if variant in (0, 2, 4):
         rounded(
             draw,
@@ -621,7 +711,6 @@ def create_card(product, data, style="bright", variant=0, settings=None):
             (245, 248, 255, 120)
         )
 
-    # Вставка товара
     product_copy = product.copy()
 
     scale = settings.get("product_scale", 1.0)
@@ -669,7 +758,6 @@ def create_card(product, data, style="bright", variant=0, settings=None):
 
     draw = ImageDraw.Draw(canvas, "RGBA")
 
-    # Блок характеристик
     info_box = layout["info"]
 
     rounded(
@@ -733,7 +821,6 @@ def create_card(product, data, style="bright", variant=0, settings=None):
         if y > info_box[3] - 45:
             break
 
-    # Нижний блок преимуществ
     benefits = data.get("benefits", [])
 
     if not benefits:
@@ -813,7 +900,6 @@ def create_card(product, data, style="bright", variant=0, settings=None):
                 2
             )
 
-    # Номер дизайна
     draw = ImageDraw.Draw(canvas, "RGBA")
 
     rounded(
@@ -1089,6 +1175,24 @@ async def start(message: Message):
     )
 
 
+# ---------------- СТАТИСТИКА АДМИНА ----------------
+
+@dp.message(F.text == "/stats")
+async def admin_stats(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    stats = get_stats()
+
+    await message.answer(
+        "📊 СТАТИСТИКА БОТА\n\n"
+        f"👥 Всего пользователей: {stats['users']}\n"
+        f"🆕 Новых сегодня: {stats['today']}\n\n"
+        f"🛍 Создано галерей карточек: {stats['cards']}\n"
+        f"🖼 Обработано фотографий: {stats['edits']}"
+    )
+
+
 # ---------------- ВЫБОР РЕЖИМА ----------------
 
 @dp.message(F.text == "🛍 Создать карточку товара")
@@ -1190,7 +1294,6 @@ async def receive_photo(message: Message):
         user_photos[user_id] = photo_bytes
 
         if user_modes[user_id] == CARD_MODE:
-            # Полностью сбрасываем предыдущий товар
             user_products.pop(user_id, None)
             user_waiting_prompt[user_id] = True
 
@@ -1238,12 +1341,9 @@ async def process_card(message: Message, prompt: str):
         )
         return
 
-    # Сохраняем именно текущую фотографию
     photo_bytes = user_photos[user_id]
 
     user_waiting_prompt.pop(user_id, None)
-
-    # Убираем предыдущие карточки перед новой генерацией
     user_products.pop(user_id, None)
 
     style = user_styles.get(user_id, "bright")
@@ -1289,6 +1389,8 @@ async def process_card(message: Message, prompt: str):
             )
 
         await message.answer_media_group(media)
+
+        add_stat("cards")
 
         await message.answer(
             "✅ Готово! Созданы 5 разных вариантов карточки.\n\n"
@@ -1357,6 +1459,8 @@ async def process_edit(message: Message, prompt: str):
             caption="Готово! Фотография обработана."
         )
 
+        add_stat("edits")
+
         await status.delete()
 
     except Exception as error:
@@ -1395,8 +1499,6 @@ async def receive_text(message: Message):
         await process_edit(message, text)
         return
 
-    # Если отправлено новое фото, текст относится к нему,
-    # а не к старым карточкам.
     if user_waiting_prompt.get(user_id):
         user_waiting_prompt.pop(user_id, None)
 
@@ -1410,7 +1512,6 @@ async def receive_text(message: Message):
 
         return
 
-    # Если карточки уже созданы — редактируем их
     if user_id in user_products:
         saved = user_products[user_id]
 
